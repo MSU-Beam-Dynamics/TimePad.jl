@@ -1,0 +1,41 @@
+name = "TimePad"
+uuid = "b0a5c6b8-3f0e-4f0b-9a63-5d1f3c7e2a94"
+version = "0.1.0"
+authors = ["Yue Hao <haoyue@msu.edu>"]
+
+[deps]
+FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+PolySeries = "6f3fcde8-8165-4326-91a7-f7698485e8a3"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+
+[weakdeps]
+Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+TrackPad = "e7bec244-bd43-46ed-8fec-7dc091d24617"
+
+# Neither sister package is registered yet; resolve them from GitHub when
+# developing or testing this repository.
+[sources]
+PolySeries = {url = "https://github.com/MSU-Beam-Dynamics/PolySeries.jl"}
+TrackPad = {url = "https://github.com/MSU-Beam-Dynamics/TrackPad.jl"}
+
+[extensions]
+TimePadEnzymeExt = "Enzyme"
+TimePadTrackPadExt = "TrackPad"
+
+[compat]
+Enzyme = "0.13"
+FFTW = "1.8"
+PolySeries = "0.1"
+StaticArrays = "1.9"
+TrackPad = "0.2"
+julia = "1.12"
+
+[extras]
+Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+TrackPad = "e7bec244-bd43-46ed-8fec-7dc091d24617"
+
+[targets]
+test = ["Test", "Enzyme", "TrackPad"]

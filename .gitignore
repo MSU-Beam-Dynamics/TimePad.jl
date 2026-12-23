@@ -1,0 +1,8 @@
+Manifest.toml
+*.jl.cov
+*.jl.*.cov
+*.mem
+docs/build/
+.DS_Store
+.vscode/
+*~
