@@ -49,6 +49,16 @@ const SOL = SolenoidField(; b0=0.03, length=0.05, radius=0.02, center=0.3)
     @test r.line[:quad].fringe != 0
 end
 
+@testset "sector magnet" begin
+    # A solenoid 0.12 m behind the bend, on the turned axis.
+    z = 0.1 + 0.1 / 0.5 * tan(0.25)
+    sol = Placed(SolenoidField(; b0=0.03, length=0.05, radius=0.02, center=0.0); origin=(0.12sin(0.5), 0.0, z + 0.12cos(0.5)), yaw=0.5, rmax=0.015)
+    line = Beamline(:bend => SectorField(; by=0.0105, zedge=0.1, length=0.1, angle=0.5, e1=0.1, e2=0.2, fringe=0.01), :sol => sol)
+    b = gaussian_bunch(Xoshiro(1), 400; charge=50e-12, ek=3e5, sigma_x=1e-3, sigma_z=1e-3, emit_x=1e-6)
+    sim = Simulation(line, plan_steps(line, b; zstop=0.3, dz=4e-3); spacecharge=SpaceCharge(; grid=(12, 12, 12), align=true))
+    check(sim, b, [:bend => :by, :bend => :angle, :bend => :e1, :bend => :e2, :bend => :fringe], [1e-4, 1e-2, 1e-2, 1e-2, 1e-3])
+end
+
 @testset "field maps" begin
     z = range(SOL.zmin, SOL.zmax; length=101)
     r = range(0, 0.012; length=9)

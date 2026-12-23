@@ -23,6 +23,7 @@ using StaticArrays
 include("bunch.jl")
 include("axismap.jl")
 include("elements.jl")
+include("mapfiles.jl")
 include("spacecharge.jl")
 include("simulation.jl")
 include("taylormap.jl")
@@ -61,12 +62,12 @@ export Species, ELECTRON, PROTON, Bunch, gaussian_bunch, cathode_bunch, gamma_be
 export beam_stats, rms_size, rms_emittance, mean_coordinate, central_moment, mean_kinetic_energy
 export to_plane, from_plane
 export AxisMap, axis_value, fourier_axis_map
-export FieldElement, RFField, SolenoidField, QuadrupoleField, DipoleField, UniformField
+export FieldElement, RFField, SolenoidField, QuadrupoleField, DipoleField, SectorField, UniformField
 export FieldMap2D, FieldMap3D, Placed, Beamline, Knob, knob_values, with_knobs, field_at
 export SpaceCharge, Cathode, StepPlan, plan_steps, Simulation, Screen, propagate, propagate!, cut
 export linear_map, TaylorMap, taylor_map, linear_part, symplectic_defect
 export value_and_gradient
 export SectionData, section_data, Surrogate, train!, surrogate_errors, SurrogateSection, Pipeline, replace_section
-export read_impactt, read_impactt_particles
+export read_impactt, read_impactt_particles, read_gdf, read_t7
 
 end # module TimePad

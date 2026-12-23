@@ -35,6 +35,67 @@ const KAPPA = -C_LIGHT / ELECTRON.mass
     @test o.X[1, 2] / u ≈ KAPPA * 0.005 * 0.1 / u * -1 rtol = 1e-3
 end
 
+@testset "steps into a field that begins ahead of the particle" begin
+    # From rest, 1e-17 m before the field, where a step of dz would last for nanoseconds.
+    E = -4e6
+    b = Bunch([0 0 0 0 0 gamma_beta(0.4)]; charge=0.0)
+    line = Beamline(:e => UniformField(; e=(0.0, 0.0, E), zmin=1e-17))
+    o = propagate(b, Simulation(line, plan_steps(line, b; zstop=0.05, dz=1e-3)))[1]
+    @test mean_kinetic_energy(o) ≈ 0.4 - E * o.X[1, 5] rtol = 1e-3
+    @test o.X[1, 5] ≈ 0.05 rtol = 0.05
+end
+
+@testset "sector magnet against its transfer matrix" begin
+    u, L, D = 1.2, 0.2, 0.1
+    # Rays (x, x', y, y', δ) from D before the magnet to D behind it, in the axes of the turned path.
+    function through(rays, angle, e1, e2, fringe)
+        by = u * angle / (abs(KAPPA) * L)       # electrons: towards +x for By > 0
+        line = Beamline(:b => SectorField(; by, zedge=D, length=L, angle, e1, e2, fringe))
+        X = zeros(length(rays), 6)
+        for (i, (x, xp, y, yp, d)) in enumerate(rays)
+            p = u * (1 + d)
+            pz = p / sqrt(1 + xp^2 + yp^2)
+            X[i, :] = [x, xp * pz, y, yp * pz, 0, pz]
+        end
+        v = C_LIGHT * u / sqrt(1 + u^2)
+        n = ceil(Int, (L + 2D) / (fringe / 12))
+        o = propagate(Bunch(X; charge=0.0), Simulation(line, uniform_plan((L + 2D) / v, n)))[1].X
+        s, c = sincos(angle)
+        x0, z0 = L / angle * (1 - c), D + L / angle * s
+        return map(axes(o, 1)) do i
+            dx, dz = o[i, 1] - x0, o[i, 5] - z0
+            px, pz = c * o[i, 2] - s * o[i, 6], s * o[i, 2] + c * o[i, 6]
+            flight = (D - (s * dx + c * dz)) / pz
+            [c * dx - s * dz + flight * px, px / pz, o[i, 3] + flight * o[i, 4], o[i, 4] / pz]
+        end
+    end
+    drift(l) = [1 l 0 0 0; 0 1 0 0 0; 0 0 1 l 0; 0 0 0 1 0; 0 0 0 0 1]
+    function edge(rho, e, fringe)
+        psi = fringe / 2rho * (1 + sin(e)^2) / cos(e)       # ∫ g(1 - g) ds = fringe/2 for a tanh
+        return [1 0 0 0 0; tan(e)/rho 1 0 0 0; 0 0 1 0 0; 0 0 -tan(e - psi)/rho 1 0; 0 0 0 0 1]
+    end
+    h = 1e-4
+    for (angle, e1, e2) in ((0.5, 0.0, 0.0), (0.5, 0.25, 0.25), (0.5, 0.3, -0.2))
+        rho = L / angle
+        s, c = sincos(angle)
+        body = [c rho*s 0 0 rho*(1-c); -s/rho c 0 0 s; 0 0 1 L 0; 0 0 0 1 0; 0 0 0 0 1]
+        fringe = 2e-3
+        exact = drift(D) * edge(rho, e2, fringe) * body * edge(rho, e1, fringe) * drift(D)
+        # δ moves the ray away from the centre of the arc, which lies at +x.
+        exact[1:2, 5] .*= -1
+        rays = [[k == j ? sign * h : 0.0 for k in 1:5] for j in 1:5 for sign in (1, -1)]
+        out = through(rays, angle, e1, e2, fringe)
+        M = reduce(hcat, [(out[2j-1] .- out[2j]) ./ 2h for j in 1:5])
+        @test maximum(abs, M .- exact[1:4, :]) < 1e-4
+        # The mirrored magnet does the mirrored thing.
+        mirrored = through([[-r[1], -r[2], r[3], r[4], r[5]] for r in rays], -angle, -e1, -e2, fringe)
+        @test all(i -> maximum(abs, mirrored[i] .- [-1, -1, 1, 1] .* out[i]) < 1e-12, eachindex(out))
+    end
+    # The reference path follows the arc; fringes displace it by a length ∝ fringe².
+    off(fringe) = abs(through([zeros(5)], 0.5, 0.0, 0.0, fringe)[1][1])
+    @test off(4e-3) < 1e-5 && 3.5 < off(8e-3) / off(4e-3) < 4.5
+end
+
 @testset "a field map tracks like its element" begin
     sol = SolenoidField(; b0=0.05, length=0.1, radius=0.03, center=0.3)
     z = range(sol.zmin, sol.zmax; length=501)

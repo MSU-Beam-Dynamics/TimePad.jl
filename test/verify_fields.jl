@@ -37,9 +37,10 @@ end
     sol = SolenoidField(; b0=0.1, length=0.1, radius=0.03, center=0.0)
     quad = QuadrupoleField(; gradient=2.0, zedge=-0.05, length=0.1, fringe=0.01)
     dip = DipoleField(; bx=0.02, by=0.05, zedge=-0.05, length=0.1, fringe=0.01)
+    sector = SectorField(; by=0.05, zedge=-0.05, length=0.1, angle=0.6, e1=0.2, e2=-0.1, fringe=0.01)
     # The expansions stop at r³, so what is left out grows at least as r² relative to d/dz.
     for (el, scales) in ((rf, (; escale=1e6 / 0.03, bscale=1e6 / 0.03 / C_LIGHT)), (sol, (; bscale=0.1 / 0.03)),
-                         (quad, (; bscale=2.0)), (dip, (; bscale=0.05 / 0.01)))
+                         (quad, (; bscale=2.0)), (dip, (; bscale=0.05 / 0.01)), (sector, (; bscale=0.05 / 0.01)))
         line = Beamline(:el => el)
         for z in (-0.053, 0.012, 0.047)
             near = maxwell_residual(line, (0.5e-3, -0.3e-3, z), 1e-10; scales...)
@@ -104,6 +105,25 @@ end
     axis = TimePad._placement(tilt[:s]) * SVector(0, 0, 1.0)
     f = field_at(tilt, (SVector(0.01, 0, 0.3) + 0.02axis)..., 0.0)
     @test f[4:6] ≈ field_at(Beamline(:s => sol), 0.0, 0.0, 0.02, 0.0)[6] * axis
+end
+
+@testset "sector magnet" begin
+    # With both faces normal to the chord it is a straight dipole, turned by half the angle.
+    for angle in (0.7, -0.4, 0.0)
+        sector = SectorField(; by=0.05, zedge=0.2, length=0.15, angle, e1=angle / 2, e2=angle / 2, fringe=0.008)
+        chord = iszero(angle) ? 0.15 : 0.15 * sin(angle / 2) / (angle / 2)
+        dipole = Placed(DipoleField(; by=0.05, zedge=0.0, length=chord, fringe=0.008); origin=(0.0, 0.0, 0.2), yaw=angle / 2)
+        for p in ((3e-3, 2e-3, 0.19), (-8e-3, -4e-3, 0.205), (0.02, 1e-3, 0.28), (0.03, 3e-3, 0.345))
+            @test maximum(abs, field_at(Beamline(:a => sector), p..., 0.0) - field_at(Beamline(:a => dipole), p..., 0.0)) < 1e-10
+        end
+    end
+    # Nothing before the entrance face, also for a bend beyond 90°, nor behind the exit face.
+    line = Beamline(:b => SectorField(; by=0.05, zedge=0.0, length=2.0, angle=2.0))
+    @test iszero(field_at(line, 0.0, 0.0, -0.01, 0.0)) && iszero(field_at(line, 0.0, 0.0, -3.0, 0.0))
+    @test field_at(line, 1 - cos(1.0), 0.0, sin(1.0), 0.0) == [0, 0, 0, 0, 0.05, 0]
+    @test iszero(field_at(line, 1 - cos(2.0) + 0.01sin(2.0), 0.0, sin(2.0) + 0.01cos(2.0), 0.0))
+    @test_throws ArgumentError SectorField(; by=0.05, zedge=0.0, length=2.0, angle=3.2)
+    @test_throws ArgumentError SectorField(; by=0.05, zedge=0.0, length=0.0, angle=0.2)
 end
 
 @testset "beamline and knobs" begin

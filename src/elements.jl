@@ -147,7 +147,7 @@ end
     DipoleField(; bx=0, by=0, zedge, length, fringe=0)
 
 Straight dipole or steering magnet with midplane field `(bx, by)` in tesla. Wrap it
-in [`Placed`](@ref) to rotate the pole faces. Vertical edge focusing comes from the
+in [`Placed`](@ref) to rotate it, or use [`SectorField`](@ref) for a bend. Vertical edge focusing comes from the
 fringe field, so a bend needs `fringe > 0`.
 """
 struct DipoleField <: FieldElement
@@ -165,6 +165,70 @@ DipoleField(; bx::Real=0.0, by::Real=0.0, zedge::Real, length::Real, fringe::Rea
     o = zero(x)
     return SVector(o, o, o, el.bx * (g - 0.5 * (g2 * (x * x))), el.by * (g - 0.5 * (g2 * (y * y))),
                    g1 * (el.bx * x + el.by * y))
+end
+
+"""
+    SectorField(; by, zedge, length, angle, e1=0, e2=0, fringe=0)
+
+Sector magnet with midplane field `by` [T] between two pole faces in the x–z plane. The
+reference path enters along z at `x = 0, z = zedge`, follows an arc of the given `length`
+and leaves at `angle` [rad] to z, towards +x for a positive angle, as with the `yaw` of
+[`Placed`](@ref).
+
+`e1` and `e2` tilt the entrance and exit face from the normal to the path. With the sign of
+`angle` they focus in y and defocus in x: `e1 = e2 = angle/2` is a rectangular magnet.
+
+The geometry does not set the field. A particle of signed charge `q` [e] and momentum
+`p = γβ·m` [eV] follows the arc if `by = -p·angle/(q·c·length)`. Its paths before and after
+the magnet cross at `z = zedge + length/angle·tan(angle/2)`; whatever stands at a distance
+`s` behind that point is `Placed(el; origin=(s·sin(angle), 0, z + s·cos(angle)), yaw=angle)`.
+
+`fringe` is the length of the tanh profile across each face, with the matching fringe field to
+second order in y, so it should not be shorter than the beam is high. Without it there is no
+focusing in y, and the steps have to be short for the sharp edges.
+"""
+struct SectorField <: FieldElement
+    by::Float64
+    zedge::Float64
+    length::Float64
+    angle::Float64
+    e1::Float64
+    e2::Float64
+    fringe::Float64
+end
+function SectorField(; by::Real, zedge::Real, length::Real, angle::Real, e1::Real=0.0, e2::Real=0.0, fringe::Real=0.0)
+    length > 0 || throw(ArgumentError("the length of a sector magnet must be positive"))
+    abs(angle) < pi || throw(ArgumentError("a sector magnet must bend by less than 180°; use several"))
+    max(abs(e1), abs(e2)) < pi / 2 || throw(ArgumentError("pole-face angles must be below 90°"))
+    fringe >= 0 || throw(ArgumentError("fringe must not be negative"))
+    return SectorField(by, zedge, length, angle, e1, e2, fringe)
+end
+# The faces are oblique, so no range in z holds for every x.
+@inline zrange(::SectorField) = (-Inf, Inf)
+@inline function emfield(el::SectorField, x, y, z, c, s)
+    h = 0.5 * el.angle
+    sh, ch = sincos(h)
+    chord = el.length * (abs(h) < 1e-4 ? 1.0 - h * h / 6.0 : sh / h)
+    s1, c1 = sincos(el.e1)
+    s2, c2 = sincos(el.angle - el.e2)
+    # Distances behind the entrance and the exit face.
+    d1 = x * s1 + (z - el.zedge) * c1
+    d2 = (x - chord * sh) * s2 + (z - el.zedge - chord * ch) * c2
+    o = zero(x)
+    reach = 12 * el.fringe
+    (_val(d1) >= -reach && _val(d2) <= reach) || return SVector(o, o, o, o, o, o)
+    iszero(el.fringe) && return SVector(o, o, o, o, el.by * one(x), o)
+    # Midplane field f = g1·g2; then By = f - y²/2·∇²f and (Bx, Bz) = y·∇f.
+    w = 1.0 / el.fringe
+    a = _tanh(w * d1)
+    b = _tanh(w * d2)
+    da = 1.0 - a * a
+    db = 1.0 - b * b
+    g1, g2 = 0.5 * (1.0 + a), 0.5 * (1.0 - b)
+    p1, p2 = (0.5 * w) * (da * g2), (-0.5 * w) * (g1 * db)
+    lap = (w * w) * (g1 * (b * db) - (a * da) * g2 - (0.5 * (s1 * s2 + c1 * c2)) * (da * db))
+    return SVector(o, o, o, el.by * (y * (p1 * s1 + p2 * s2)), el.by * (g1 * g2 - 0.5 * (lap * (y * y))),
+                   el.by * (y * (p1 * c1 + p2 * c2)))
 end
 
 """

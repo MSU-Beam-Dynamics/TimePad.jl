@@ -347,6 +347,10 @@ function plan_steps(line::Beamline, b::Bunch; zstop::Real, dz::Real=2e-3, dtmax:
         f = field_at(line, x, y, z, t)
         accel = abs(kappa) * sqrt(f[1]^2 + f[2]^2 + f[3]^2)
         dt = min(limit, dz * gamma / (C_LIGHT * max(uz, 1e-12)), du / max(accel, 1e-30))
+        # A field that begins within the step, as at the surface of a cathode, is not seen from its start.
+        d = C_LIGHT * dt / 2 / gamma
+        f = field_at(line, x + ux * d, y + uy * d, z + uz * d, t + dt / 2)
+        dt = min(dt, 2du / max(abs(kappa) * sqrt(f[1]^2 + f[2]^2 + f[3]^2), 1e-30))
         # The last particle crosses in the middle of the last short step. At its very end,
         # rounding could push the crossing into the next, much longer step.
         emitting = t - b.t < emission
