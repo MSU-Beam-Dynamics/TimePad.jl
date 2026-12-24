@@ -11,7 +11,7 @@ beam(P, uz) = Bunch(hcat(P[:, 1], zeros(N), P[:, 2], zeros(N), P[:, 3], fill(uz,
 @testset "uniform sphere in its rest frame" begin
     R = 1e-3
     exact = coulomb(Q) / R^3 .* (R .* POINTS)
-    for shape in (:cic, :tsc), uz in (1e-6, 1.2)
+    for shape in (:cic, :tsc), uz in (0.0, 1.2)
         gamma = sqrt(1 + uz^2)
         P = R .* POINTS .* [1 1 1/gamma]
         f = self_force(beam(P, uz), SpaceCharge(; shape))
@@ -19,6 +19,8 @@ beam(P, uz) = Bunch(hcat(P[:, 1], zeros(N), P[:, 2], zeros(N), P[:, 3], fill(uz,
         @test relative_rms(f, exact .* [1/gamma 1/gamma 1]) < 0.04
         @test all(abs.(sum(f; dims=1)) .< 1e-3 .* sum(abs, f; dims=1))      # no net force
     end
+    f = self_force(beam(R .* POINTS, 0.0), SpaceCharge(; align=true))       # no direction to align to
+    @test relative_rms(f, exact) < 0.04
 end
 
 @testset "Gaussian bunch" begin

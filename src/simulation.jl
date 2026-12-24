@@ -42,25 +42,57 @@ Base.show(io::IO, p::StepPlan) = print(io, "StepPlan(", length(p), " steps, t = 
     " s, z = ", p.zref[1], " … ", p.zref[end], " m)")
 
 """
-    Simulation(line, plan; spacecharge=nothing, cathode=nothing, threaded=true)
+    Simulation(line, plan; spacecharge=nothing, cathode=nothing, threaded=true,
+               device=nothing, precision=nothing)
 
 Everything needed to track a [`Bunch`](@ref) with [`propagate`](@ref).
+
+`device` is where to track: `nothing` for the processor, `MetalBackend()` after `using Metal`
+for an Apple GPU, or `CUDABackend()` after `using CUDA` for an NVIDIA GPU; any other backend
+of KernelAbstractions.jl should work, too. `precision` is `Float64`, the default where the
+device has it, or `Float32`: fields and kicks are then computed in single precision, but
+coordinates keep about 14 digits. See [`with_device`](@ref).
 """
-struct Simulation{L<:Beamline}
+struct Simulation{L<:Beamline,D}
     line::L
     plan::StepPlan
     spacecharge::Union{Nothing,SpaceCharge}
     cathode::Union{Nothing,Cathode}
     threaded::Bool
+    device::D                       # nothing or a Device
 end
-function Simulation(line::Beamline, plan::StepPlan; spacecharge=nothing, cathode=nothing, threaded::Bool=true)
+function Simulation(line::Beamline, plan::StepPlan; spacecharge=nothing, cathode=nothing, threaded::Bool=true,
+                    device=nothing, precision=nothing)
     spacecharge !== nothing && spacecharge.align && cathode !== nothing && cathode.image &&
         throw(ArgumentError("a cathode image needs align = false: the image plane is z = 0"))
-    return Simulation(line, plan, spacecharge, cathode, threaded)
+    return Simulation(line, plan, spacecharge, cathode, threaded, _device(device, precision))
 end
-with_line(sim::Simulation, line::Beamline) = Simulation(line, sim.plan, sim.spacecharge, sim.cathode, sim.threaded)
+with_line(sim::Simulation, line::Beamline) =
+    Simulation(line, sim.plan, sim.spacecharge, sim.cathode, sim.threaded, sim.device)
+
+# A backend of KernelAbstractions.jl and the precision to use on it. TimePadGPUExt, which is
+# loaded with that package, makes and uses it.
+struct Device{B}
+    backend::B
+    precision::DataType
+end
+_device(::Nothing, precision) = precision in (nothing, Float64) ? nothing :
+    throw(ArgumentError("without a `device`, tracking is in Float64"))
+_device(d::Device, precision) = precision === nothing ? d : _device(d.backend, precision)
+_device(device, precision) = throw(ArgumentError(
+    "`device` must be a backend of KernelAbstractions.jl, such as MetalBackend() or CUDABackend(), not $(repr(device))"))
+
+"""
+    with_device(sim, device; precision=nothing)
+
+`sim`, a [`Simulation`](@ref) or a [`Pipeline`](@ref), to be tracked on another `device`;
+`nothing` is the processor.
+"""
+with_device(sim::Simulation, device; precision=nothing) =
+    Simulation(sim.line, sim.plan, sim.spacecharge, sim.cathode, sim.threaded, _device(device, precision))
 with_knobs(sim::Simulation, knobs, values) = with_line(sim, with_knobs(sim.line, knobs, values))
-Base.show(io::IO, s::Simulation) = print(io, "Simulation(", s.line, ", ", s.plan, ")")
+Base.show(io::IO, s::Simulation) = print(io, "Simulation(", s.line, ", ", s.plan,
+    s.device === nothing ? "" : ", $(nameof(typeof(s.device.backend))) in $(s.device.precision)", ")")
 
 const CHUNK = 512       # particles per task
 
@@ -90,13 +122,13 @@ function first_drift!(X, part, status, range, half, beta)
         if status[i] == WAITING
             X[i, 5] += beta * half
         elseif status[i] > 0
-            z, f = X[i, 5], 1.0
+            z, f = X[i, 5], one(half)
             if beta > 0 && z <= 0
-                f = 1.0 + z / (2 * beta * half)
-                z = 0.0
+                f = 1.0 + _short(z) / (2 * beta * half)
+                z = zero(z)
             end
             part[i] = f
-            ux, uy, uz = X[i, 2], X[i, 4], X[i, 6]
+            ux, uy, uz = _short(X[i, 2]), _short(X[i, 4]), _short(X[i, 6])
             d = f * half / sqrt(1 + ux * ux + uy * uy + uz * uz)
             X[i, 1] += ux * d
             X[i, 3] += uy * d
@@ -111,7 +143,7 @@ function last_drift!(X, part, status, range, half, beta)
         if status[i] == WAITING
             X[i, 5] += beta * half
         elseif status[i] > 0
-            ux, uy, uz = X[i, 2], X[i, 4], X[i, 6]
+            ux, uy, uz = _short(X[i, 2]), _short(X[i, 4]), _short(X[i, 6])
             d = part[i] * half / sqrt(1 + ux * ux + uy * uy + uz * uz)
             X[i, 1] += ux * d
             X[i, 3] += uy * d
@@ -151,6 +183,17 @@ end
 # Boris rotation, the scheme of IMPACT-T. `h` is (q/mc)·dt/2 in m/V. Generic in the
 # number type, so the same kernel also pushes Taylor polynomials.
 @inline function boris(ux, uy, uz, ex, ey, ez, bx, by, bz, h)
+    (ax, ay, az), (rx, ry, rz) = _boris_rotation(ux, uy, uz, ex, ey, ez, bx, by, bz, h)
+    return (ax + rx + h * ex, ay + ry + h * ey, az + rz + h * ez)
+end
+# Momenta of two words get the change of the momentum added, which has an error of its own
+# size only and not of the size of the momentum.
+@inline function boris(ux::Twofold, uy::Twofold, uz::Twofold, ex, ey, ez, bx, by, bz, h)
+    _, (rx, ry, rz) = _boris_rotation(_short(ux), _short(uy), _short(uz), ex, ey, ez, bx, by, bz, h)
+    return (ux + (2.0 * (h * ex) + rx), uy + (2.0 * (h * ey) + ry), uz + (2.0 * (h * ez) + rz))
+end
+# Momentum after half the electric kick, and its change by the magnetic rotation.
+@inline function _boris_rotation(ux, uy, uz, ex, ey, ez, bx, by, bz, h)
     ax = ux + h * ex
     ay = uy + h * ey
     az = uz + h * ez
@@ -160,9 +203,7 @@ end
     px = ax + (ay * tz - az * ty)
     py = ay + (az * tx - ax * tz)
     pz = az + (ax * ty - ay * tx)
-    return (ax + q * (py * tz - pz * ty) + h * ex,
-            ay + q * (pz * tx - px * tz) + h * ey,
-            az + q * (px * ty - py * tx) + h * ez)
+    return (ax, ay, az), (q * (py * tz - pz * ty), q * (pz * tx - px * tz), q * (px * ty - py * tx))
 end
 
 function kick!(X, F, part, status, range, h)
@@ -197,10 +238,16 @@ function begin_step!(w::Workspace, sim::Simulation, X, alive, charge, species::S
     nbins = sim.spacecharge === nothing ? 1 : sim.spacecharge.bins
     beta = cat === nothing ? 0.0 : cat.beta
     flying, z = assign_bins!(w.status, X, alive, cat === nothing ? -Inf : -beta * C_LIGHT * dt, nbins)
+    return _step_info(sim, size(X, 1), flying, z, charge, species, t, dt)
+end
+# For `flying` of `n` particles beyond the cathode, at the mean position `z`.
+function _step_info(sim::Simulation, n, flying, z, charge, species::Species, t, dt)
+    cat = sim.cathode
     selffield = sim.spacecharge !== nothing && charge > 0 && flying >= 8
     image = selffield && cat !== nothing && cat.image && z < cat.zimage
-    coulomb = sign(species.charge) * charge / size(X, 1) / (4pi * EPS0)
-    return StepInfo(t, dt, selffield, image, coulomb, species.charge * C_LIGHT / species.mass * dt / 2, beta)
+    coulomb = sign(species.charge) * charge / n / (4pi * EPS0)
+    return StepInfo(t, dt, selffield, image, coulomb, species.charge * C_LIGHT / species.mass * dt / 2,
+                    cat === nothing ? 0.0 : cat.beta)
 end
 
 function step!(X, w::Workspace, sim::Simulation, s::StepInfo)
@@ -230,12 +277,12 @@ function finish_step!(X, part, F, status, groups, eb, g, sc, t, h, half, beta, r
 end
 
 # Mark particles beyond the aperture, or fallen back onto the cathode.
-function find_losses!(alive, X, status, sim::Simulation)
-    r2 = sim.line.aperture^2
-    cathode = sim.cathode !== nothing
-    @inbounds for i in eachindex(alive)
+find_losses!(alive, X, status, sim::Simulation) =
+    find_losses!(alive, X, status, sim.line.aperture^2, sim.cathode !== nothing, eachindex(alive))
+function find_losses!(alive, X, status, r2, cathode::Bool, range)
+    @inbounds for i in range
         status[i] > 0 || continue
-        if X[i, 1]^2 + X[i, 3]^2 > r2 || (cathode && X[i, 5] <= 0)
+        if _short(X[i, 1])^2 + _short(X[i, 3])^2 > r2 || (cathode && X[i, 5] <= 0)
             alive[i] = false
         end
     end
@@ -274,11 +321,15 @@ end
 
 Track `bunch` through all steps of `sim`. `every > 0` records [`beam_stats`](@ref)
 at the start, after every `every` steps, and at the end. The result is the same, bit
-for bit, for any number of threads.
+for bit, for any number of threads, and in every run on the same device.
 """
 function propagate!(b::Bunch, sim::Simulation; every::Integer=0, screens::AbstractVector{Screen}=Screen[],
-                    workspace::Workspace=Workspace(sim, length(b)))
+                    workspace=_workspace(sim, length(b)))
     _check_start(b, sim)
+    return _propagate!(b, sim, workspace, every, screens)
+end
+_workspace(sim::Simulation{<:Beamline,Nothing}, n::Int) = Workspace(sim, n)
+function _propagate!(b::Bunch, sim::Simulation, workspace::Workspace, every, screens)
     stats = typeof(beam_stats(b))[]
     every > 0 && push!(stats, beam_stats(b))
     for screen in screens
@@ -392,6 +443,6 @@ function cut(sim::Simulation, zs::Real...)
         dts = p.dts[edges[i]:edges[i+1]-1]
         piece = StepPlan(t0, dts, p.zref[edges[i]:edges[i+1]])
         t0 = tstop(piece)       # summed exactly as in propagate!
-        return Simulation(sim.line, piece, sim.spacecharge, sim.cathode, sim.threaded)
+        return Simulation(sim.line, piece, sim.spacecharge, sim.cathode, sim.threaded, sim.device)
     end
 end

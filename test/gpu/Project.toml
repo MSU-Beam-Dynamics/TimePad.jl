@@ -1,0 +1,12 @@
+[deps]
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
+PolySeries = "6f3fcde8-8165-4326-91a7-f7698485e8a3"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+TimePad = "b0a5c6b8-3f0e-4f0b-9a63-5d1f3c7e2a94"
+
+[sources]
+PolySeries = {url = "https://github.com/MSU-Beam-Dynamics/PolySeries.jl"}
+TimePad = {path = "../.."}

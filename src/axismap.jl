@@ -3,6 +3,8 @@
 # The number behind a coordinate, for branches and table lookups.
 @inline _val(x::Real) = x
 @inline _val(x::CTPS) = cst(x)
+# An index as such a number, to subtract it from a coordinate.
+@inline _index(x, i::Integer) = oftype(_val(x), i)
 
 """
     AxisMap
@@ -20,11 +22,11 @@ The sampled form fits a cosine series, i.e. it extends the data evenly about bot
 ends. That suits a profile that has died out at its ends and also a gun field that
 starts at a conducting cathode. Check the fit with [`axis_value`](@ref).
 """
-struct AxisMap
-    z0::Float64
-    dz::Float64
+struct AxisMap{T<:Real,V<:AbstractVector}
+    z0::T
+    dz::T
     n::Int
-    table::Vector{SVector{5,Float64}}
+    table::V
 end
 
 axis_range(m::AxisMap) = (m.z0, m.z0 + m.dz * (m.n - 1))
@@ -92,7 +94,7 @@ end
 @inline function axis_eval(m::AxisMap, z)
     s = (z - m.z0) * (1.0 / m.dz)
     i = clamp(unsafe_trunc(Int, _val(s)), 0, m.n - 2)
-    t = s - Float64(i)
+    t = s - _index(s, i)
     @inbounds a = m.table[i+1]
     @inbounds b = m.table[i+2]
     h = m.dz

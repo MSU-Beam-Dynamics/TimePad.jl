@@ -11,6 +11,7 @@ together.
   image charge of a cathode.
 - **Gradients** of any function of the final bunch with respect to all settings, the bunch charge
   and every initial coordinate, in one pass (Enzyme).
+- **GPUs**: the same tracking on Apple GPUs (Metal) and NVIDIA GPUs (CUDA).
 - **Taylor maps** of the external fields to any order (PolySeries).
 - **Surrogates**: learn a section of the line, with its space charge, and use the network in its
   place. Gradients pass through it.
@@ -25,8 +26,8 @@ Pkg.add(url="https://github.com/MSU-Beam-Dynamics/PolySeries.jl")
 Pkg.add(url="https://github.com/MSU-Beam-Dynamics/TimePad.jl")
 ```
 
-Gradients and training need `using Enzyme`. The conversion of TrackPad lattices needs
-`using TrackPad`. Start Julia with several threads (`julia -t auto`).
+Gradients and training need `using Enzyme`, GPUs `using Metal` or `using CUDA`, and the
+conversion of TrackPad lattices `using TrackPad`. Start Julia with several threads (`julia -t auto`).
 
 ## Tracking
 
@@ -70,6 +71,56 @@ the step plan, the energy bin of each particle, and which particles are lost.
 The space-charge box follows the outermost particles, so the result has kinks where another
 particle becomes the outermost. A finite-difference check disagrees when its step crosses one;
 use a smaller step.
+
+## On a GPU
+
+```julia
+using Metal                                             # or: using CUDA
+gpu = with_device(sim, MetalBackend())                  # or: CUDABackend()
+final, _ = propagate(bunch, gpu)
+```
+
+`Simulation(…; device=MetalBackend())` does the same. Everything that takes a simulation keeps
+its device: `cut`, `with_knobs`, `section_data`, `Pipeline`. Bunches and results are ordinary
+arrays, and a surrogate, the statistics and the gradients are computed on the processor;
+`value_and_gradient` refuses a simulation with a device, so give it `with_device(gpu, nothing)`.
+
+**CUDA has not been run yet**, because no NVIDIA GPU was at hand. Its compiler accepts all kernels,
+checked up to the final code generation. Please run the tests below before relying on it. Metal was tested on an M3 Max.
+
+Time per step in ms, with space charge, on an M3 Max (GPU with Metal, processor with 12 threads):
+
+| particles | grid | GPU | processor | ratio |
+|---:|---:|---:|---:|---:|
+| 10⁴ | 32³ | 0.5 | 1.2 | 2.5 |
+| 10⁵ | 32³ | 0.7 | 2.1 | 3 |
+| 10⁵ | 64³ | 1.8 | 9.3 | 5 |
+| 10⁶ | 32³ | 3.4 | 10.6 | 3 |
+| 10⁶ | 64³ | 3.8 | 20 | 5 |
+| 10⁶ | 128³ | 12.5 | 88 | 7 |
+
+- The first call compiles for some seconds. After that a run costs the time above per step, and
+  about 40 ms per million particles to go to the device and back. `every` brings the bunch back
+  each time, so do not record every step.
+- NVIDIA GPUs track in `Float64`. Apple GPUs have only `Float32`, which `precision=Float32` also
+  selects elsewhere. Coordinates and the Green function are then kept in pairs of `Float32`,
+  with 14 digits, and only fields and kicks have 7. For the example injector with 100,000
+  particles and a 48³ grid, sizes, emittances and energy spread agree with the processor
+  within 2·10⁻⁵, and single particles within 6·10⁻⁴ of the rms size. A particle that
+  passes a sharp edge within rounding, of an aperture or of a hard-edge magnet, may end up on
+  the other side of it.
+- A run gives the same bits every time on the same device, but not the same as the processor.
+- An element of your own needs fields of parametric type for `Float32`; see `?FieldElement`.
+- Space charge needs Metal 1.10 or later. In one environment with TrackPad 0.2, Julia installs
+  Metal 1.11 or CUDA 5.11, which TimePad supports as well as the current versions.
+- Other backends of KernelAbstractions.jl (AMD, Intel) may work. They have not been tried.
+
+To test and time the GPU of a machine:
+
+```
+julia --project=test/gpu -e 'using Pkg; Pkg.instantiate()'
+julia --project=test/gpu -t auto test/gpu/runtests.jl
+```
 
 ## Surrogates
 
@@ -190,7 +241,7 @@ the axis. TimePad has not been compared with results of GPT, or with measurement
 
 ## Not included
 
-GPU tracking, spin, wakefields and CSR, collisions between particles, ionisation, and conducting
+Gradients on a GPU, spin, wakefields and CSR, collisions between particles, ionisation, and conducting
 boundaries other than a flat cathode at `z = 0`. Space charge assumes that the velocities
 within a bunch, or within an energy bin, differ little from their mean.
 
@@ -200,7 +251,8 @@ within a bunch, or within an energy bin, differ little from their mean.
 using Pkg; Pkg.test("TimePad")
 ```
 
-The files in `test/` also run alone, and at the same time. The comparison with the EIC
+The files in `test/` also run alone, and at the same time. The GPU kernels are tested on the
+processor, through KernelAbstractions.jl; `test/gpu` tests them on a GPU. The comparison with the EIC
 preinjector needs files that are not part of TimePad. It is skipped, and counted as `Broken`,
 unless `TIMEPAD_PREINJECTOR` holds the path of the `Preinjector` directory of the lattice
 repository.

@@ -82,7 +82,7 @@ end
 function selffield_adjoint!(dX, dpart, d::SelfFieldShadow, w::SpaceChargeWork, X, part, status, coulomb, image, threaded)
     dcoulomb = 0.0
     for b in 1:w.sc.bins
-        iszero(w.g[NGEOM+b]) && continue
+        isnan(w.g[NGEOM+b]) && continue
         charge!(w, X, part, status, b, threaded)
         fill!(d.rho, 0.0)
         for mirrored in (image ? (false, true) : (false,))
@@ -257,6 +257,8 @@ function TimePad.value_and_gradient(loss, sim::Simulation, bunch::Bunch; kw...)
 end
 
 function TimePad.value_and_gradient(loss, p::Pipeline, bunch::Bunch; knobs=Knob[], memory::Real=2^30)
+    all(s -> (s isa Simulation ? s : s.sim).device === nothing, p.sections) || throw(ArgumentError(
+        "gradients are computed on the processor only: pass with_device(sim, nothing)"))
     b = bunch
     records = map(p.sections) do section
         if section isa Simulation || !uses_surrogate(section, b)

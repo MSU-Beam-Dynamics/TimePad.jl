@@ -40,7 +40,7 @@ Base.getindex(d::SectionData, i::AbstractVector) =
 
 Track every bunch through `section`, a [`Simulation`](@ref) usually made with
 [`cut`](@ref), with `knobs` set to the column `settings[:, i]` for bunch `i`. Bunches are
-tracked in parallel. Give it bunches as they really arrive at the section, over the whole
+tracked in parallel, or one after another if the section has a `device`. Give it bunches as they really arrive at the section, over the whole
 range of upstream settings and charges that the surrogate will be used for.
 """
 function section_data(section::Simulation, bunches::AbstractVector{Bunch}; knobs=Knob[],
@@ -53,11 +53,19 @@ function section_data(section::Simulation, bunches::AbstractVector{Bunch}; knobs
     all(b -> b.species == species, bunches) || throw(ArgumentError("all bunches must be of one species"))
     outputs = Vector{Matrix{Float64}}(undef, n)
     keep = Vector{Vector{Bool}}(undef, n)
-    serial = Simulation(section.line, section.plan, section.spacecharge, section.cathode, false)
-    Threads.@threads :dynamic for i in 1:n
-        b, _ = propagate(bunches[i], with_knobs(serial, knobs, @view settings[:, i]))
+    serial = Simulation(section.line, section.plan, section.spacecharge, section.cathode, false, section.device)
+    function track(i; kw...)
+        b, _ = propagate(bunches[i], with_knobs(serial, knobs, @view settings[:, i]); kw...)
         outputs[i] = b.X
         keep[i] = b.alive
+    end
+    if section.device === nothing
+        Threads.@threads :dynamic for i in 1:n
+            track(i)
+        end
+    else
+        workspace = _workspace(serial, length(bunches[1]))
+        foreach(i -> length(bunches[i]) == length(bunches[1]) ? track(i; workspace) : track(i), 1:n)
     end
     lost = sum(count(bunches[i].alive) - count(keep[i]) for i in 1:n) / sum(b -> count(b.alive), bunches)
     lost <= 0.005 || throw(ArgumentError(
@@ -431,14 +439,14 @@ anything but its knobs.
 `surrogate` may be of any type with methods for [`TimePad.apply!`](@ref) and
 [`TimePad.outside_domain`](@ref), e.g. a wrapped Lux model.
 """
-struct SurrogateSection{S,L<:Beamline}
+struct SurrogateSection{S,L<:Beamline,D}
     surrogate::S
-    sim::Simulation{L}
+    sim::Simulation{L,D}
     outside::Symbol
-    function SurrogateSection(s, sim::Simulation{L}; outside::Symbol=:fallback) where {L}
+    function SurrogateSection(s, sim::Simulation{L,D}; outside::Symbol=:fallback) where {L,D}
         outside in (:fallback, :error, :ignore) || throw(ArgumentError("outside must be :fallback, :error or :ignore"))
         _check_section(s, sim)
-        return new{typeof(s),L}(s, sim, outside)
+        return new{typeof(s),L,D}(s, sim, outside)
     end
 end
 _check_section(s, sim) = nothing
@@ -449,6 +457,8 @@ function _check_section(s::Surrogate, sim::Simulation)
 end
 with_knobs(s::SurrogateSection, knobs, values) =
     SurrogateSection(s.surrogate, with_knobs(s.sim, knobs, values); outside=s.outside)
+with_device(s::SurrogateSection, device; kw...) =
+    SurrogateSection(s.surrogate, with_device(s.sim, device; kw...); outside=s.outside)
 
 # Whether the surrogate, and not the tracking code, handles this bunch.
 function uses_surrogate(s::SurrogateSection, b::Bunch)
@@ -479,6 +489,7 @@ struct Pipeline
     sections::Vector{Union{Simulation,SurrogateSection}}
 end
 with_knobs(p::Pipeline, knobs, values) = Pipeline([with_knobs(s, knobs, values) for s in p.sections])
+with_device(p::Pipeline, device; kw...) = Pipeline([with_device(s, device; kw...) for s in p.sections])
 Base.show(io::IO, p::Pipeline) = print(io, "Pipeline(", join([s isa Simulation ? "tracked" : "surrogate" for s in p.sections], " → "), ")")
 function propagate!(b::Bunch, p::Pipeline; screens::AbstractVector{Screen}=Screen[], kw...)
     stats = typeof(beam_stats(b))[]

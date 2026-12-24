@@ -2,10 +2,23 @@
 # point of the laboratory frame; overlapping elements simply add.
 #
 # `emfield(el, x, y, z, c, s)` receives `(c, s) = phasor(el, t)`, which is common to
-# all particles of a step. The coordinates may be Float64 or PolySeries CTPS.
+# all particles of a step. The coordinates may be Float64, PolySeries CTPS or, on a device
+# without Float64, Single.
 
-"Supertype of everything a [`Beamline`](@ref) can hold."
+"""
+Supertype of everything a [`Beamline`](@ref) can hold.
+
+An element of your own is a `struct` with a method of `TimePad.emfield(el, x, y, z, c, s)`,
+which returns `SVector(Ex, Ey, Ez, Bx, By, Bz)`, and one of `TimePad.zrange(el)`, the range of
+`z` outside which its field is zero; `TimePad.phasor(el, t)` gives `(c, s)` if it depends on
+time. For tracking in single precision, which is all that Apple GPUs do, its fields need the
+types of parameters, as in `struct MyField{T} <: FieldElement; b::T; end`, not `Float64`.
+"""
 abstract type FieldElement end
+
+# The same element (or map) with other values, which may be of other types.
+_rebuild(el, values) = Base.typename(typeof(el)).wrapper(values...)
+_fields(el) = ntuple(i -> getfield(el, i), fieldcount(typeof(el)))
 
 "Time factors `(cos, sin)` of an element at time `t`; `(1, 0)` for static fields."
 @inline phasor(::FieldElement, t) = (1.0, 0.0)
@@ -20,18 +33,18 @@ Off axis the field is expanded to third order in `r`, as in IMPACT-T's `SolRF`.
 The field acts for `0 <= z - zedge <= length` inside the map; `length = nothing`
 means the whole map. A travelling wave is the sum of two standing waves.
 """
-struct RFField <: FieldElement
-    map::AxisMap
-    scale::Float64
-    freq::Float64
-    phase::Float64
-    zedge::Float64
-    zmin::Float64
-    zmax::Float64
+struct RFField{T<:Real,M<:AxisMap} <: FieldElement
+    map::M
+    scale::T
+    freq::T
+    phase::T
+    zedge::T
+    zmin::T
+    zmax::T
 end
 function RFField(map::AxisMap; scale::Real, freq::Real, phase::Real=0.0, zedge::Real=0.0, length=nothing)
     lo, hi = _window(map, length)
-    return RFField(map, scale, freq, phase, zedge, zedge + lo, zedge + hi)
+    return RFField(map, Float64.((scale, freq, phase, zedge, zedge + lo, zedge + hi))...)
 end
 # Where a map acts, relative to its zedge.
 function _window(map::AxisMap, len)
@@ -66,16 +79,16 @@ from the coil.
 
 A map that ends where the field is still finite leaves out the edge kick `q·Bz·r/2` there.
 """
-struct SolenoidField <: FieldElement
-    map::AxisMap
-    scale::Float64
-    zedge::Float64
-    zmin::Float64
-    zmax::Float64
+struct SolenoidField{T<:Real,M<:AxisMap} <: FieldElement
+    map::M
+    scale::T
+    zedge::T
+    zmin::T
+    zmax::T
 end
 function SolenoidField(map::AxisMap; scale::Real, zedge::Real=0.0, length=nothing)
     lo, hi = _window(map, length)
-    return SolenoidField(map, scale, zedge, zedge + lo, zedge + hi)
+    return SolenoidField(map, Float64.((scale, zedge, zedge + lo, zedge + hi))...)
 end
 function SolenoidField(; b0::Real, length::Real, radius::Real, center::Real)
     h = length / 2
@@ -124,14 +137,14 @@ end
 particles in x. `fringe > 0` rounds both ends with a tanh of that length and adds
 the matching fringe field.
 """
-struct QuadrupoleField <: FieldElement
-    gradient::Float64
-    zedge::Float64
-    length::Float64
-    fringe::Float64
+struct QuadrupoleField{T<:Real} <: FieldElement
+    gradient::T
+    zedge::T
+    length::T
+    fringe::T
 end
 QuadrupoleField(; gradient::Real, zedge::Real, length::Real, fringe::Real=0.0) =
-    QuadrupoleField(gradient, zedge, length, fringe)
+    QuadrupoleField(Float64.((gradient, zedge, length, fringe))...)
 @inline zrange(el::QuadrupoleField) = _edge_range(el.zedge, el.length, el.fringe)
 @inline function emfield(el::QuadrupoleField, x, y, z, c, s)
     g, g1, g2 = _edge_profile(z, el.zedge, el.length, el.fringe)
@@ -150,15 +163,15 @@ Straight dipole or steering magnet with midplane field `(bx, by)` in tesla. Wrap
 in [`Placed`](@ref) to rotate it, or use [`SectorField`](@ref) for a bend. Vertical edge focusing comes from the
 fringe field, so a bend needs `fringe > 0`.
 """
-struct DipoleField <: FieldElement
-    bx::Float64
-    by::Float64
-    zedge::Float64
-    length::Float64
-    fringe::Float64
+struct DipoleField{T<:Real} <: FieldElement
+    bx::T
+    by::T
+    zedge::T
+    length::T
+    fringe::T
 end
 DipoleField(; bx::Real=0.0, by::Real=0.0, zedge::Real, length::Real, fringe::Real=0.0) =
-    DipoleField(bx, by, zedge, length, fringe)
+    DipoleField(Float64.((bx, by, zedge, length, fringe))...)
 @inline zrange(el::DipoleField) = _edge_range(el.zedge, el.length, el.fringe)
 @inline function emfield(el::DipoleField, x, y, z, c, s)
     g, g1, g2 = _edge_profile(z, el.zedge, el.length, el.fringe)
@@ -187,21 +200,21 @@ the magnet cross at `z = zedge + length/angle·tan(angle/2)`; whatever stands at
 second order in y, so it should not be shorter than the beam is high. Without it there is no
 focusing in y, and the steps have to be short for the sharp edges.
 """
-struct SectorField <: FieldElement
-    by::Float64
-    zedge::Float64
-    length::Float64
-    angle::Float64
-    e1::Float64
-    e2::Float64
-    fringe::Float64
+struct SectorField{T<:Real} <: FieldElement
+    by::T
+    zedge::T
+    length::T
+    angle::T
+    e1::T
+    e2::T
+    fringe::T
 end
 function SectorField(; by::Real, zedge::Real, length::Real, angle::Real, e1::Real=0.0, e2::Real=0.0, fringe::Real=0.0)
     length > 0 || throw(ArgumentError("the length of a sector magnet must be positive"))
     abs(angle) < pi || throw(ArgumentError("a sector magnet must bend by less than 180°; use several"))
     max(abs(e1), abs(e2)) < pi / 2 || throw(ArgumentError("pole-face angles must be below 90°"))
     fringe >= 0 || throw(ArgumentError("fringe must not be negative"))
-    return SectorField(by, zedge, length, angle, e1, e2, fringe)
+    return SectorField(Float64.((by, zedge, length, angle, e1, e2, fringe))...)
 end
 # The faces are oblique, so no range in z holds for every x.
 @inline zrange(::SectorField) = (-Inf, Inf)
@@ -236,14 +249,14 @@ end
 
 Constant fields [V/m, T] between two planes.
 """
-struct UniformField <: FieldElement
-    e::SVector{3,Float64}
-    b::SVector{3,Float64}
-    zmin::Float64
-    zmax::Float64
+struct UniformField{T<:Real} <: FieldElement
+    e::SVector{3,T}
+    b::SVector{3,T}
+    zmin::T
+    zmax::T
 end
 UniformField(; e=(0.0, 0.0, 0.0), b=(0.0, 0.0, 0.0), zmin::Real=-Inf, zmax::Real=Inf) =
-    UniformField(SVector{3,Float64}(e), SVector{3,Float64}(b), zmin, zmax)
+    UniformField(SVector{3,Float64}(e), SVector{3,Float64}(b), Float64(zmin), Float64(zmax))
 @inline zrange(el::UniformField) = (el.zmin, el.zmax)
 @inline function emfield(el::UniformField, x, y, z, c, s)
     o = one(x)
@@ -254,8 +267,8 @@ end
 
 # Map data. A type of its own, so that TimePadEnzymeExt can declare it constant:
 # gradients are taken with respect to settings, not with respect to field maps.
-struct FieldTable{T,N}
-    data::Array{T,N}
+struct FieldTable{A<:AbstractArray}
+    data::A
 end
 Base.size(t::FieldTable, d...) = size(t.data, d...)
 Base.@propagate_inbounds Base.getindex(t::FieldTable, i...) = t.data[i...]
@@ -280,15 +293,15 @@ Internally `Er/r`, `Bphi/r`, `Br/r`, `Ez` and `Bz` are resampled in `r²` and
 interpolated with cubic convolution. They are smooth functions of `r²`, so the
 field and its derivatives are regular on the axis.
 """
-struct FieldMap2D <: FieldElement
-    table::FieldTable{SVector{5,Float64},2}     # (Er/r, Ez, Bphi/r, Br/r, Bz) on (r², z)
-    dr2::Float64
-    z0::Float64
-    dz::Float64
-    scale::Float64
-    freq::Float64
-    phase::Float64
-    zedge::Float64
+struct FieldMap2D{T<:Real,F<:FieldTable} <: FieldElement
+    table::F                                    # (Er/r, Ez, Bphi/r, Br/r, Bz) on (r², z)
+    dr2::T
+    z0::T
+    dz::T
+    scale::T
+    freq::T
+    phase::T
+    zedge::T
 end
 function FieldMap2D(r::AbstractVector, z::AbstractVector; ez=nothing, er=nothing, bphi=nothing, br=nothing,
                     bz=nothing, scale::Real=1.0, freq::Real=0.0, phase::Real=0.0, zedge::Real=0.0)
@@ -319,7 +332,7 @@ function FieldMap2D(r::AbstractVector, z::AbstractVector; ez=nothing, er=nothing
             end
         end)
     end
-    return FieldMap2D(FieldTable(table), dr2, Float64(z[1]), (z[end] - z[1]) / (nz - 1), scale, freq, phase, zedge)
+    return FieldMap2D(FieldTable(table), Float64.((dr2, z[1], (z[end] - z[1]) / (nz - 1), scale, freq, phase, zedge))...)
 end
 function _check_uniform(v, what)
     length(v) >= 4 || throw(ArgumentError("the $what grid needs at least 4 points"))
@@ -349,8 +362,8 @@ end
     _val(u) <= n2 - 1 || return zero(SVector(x, x, x, x, x, x))
     i = clamp(unsafe_trunc(Int, _val(u)), 0, n2 - 2)
     k = clamp(unsafe_trunc(Int, _val(w)), 0, nz - 2)
-    wu = _cubic_weights(u - Float64(i))
-    wz = _cubic_weights(w - Float64(k))
+    wu = _cubic_weights(u - _index(u, i))
+    wz = _cubic_weights(w - _index(w, k))
     o = zero(x)
     a1, a2, a3, a4, a5 = o, o, o, o, o
     @inbounds for kk in 1:4
@@ -377,14 +390,14 @@ Field map on a uniform Cartesian grid, interpolated with cubic convolution. `e` 
 `b` are `3×nx×ny×nz` arrays (either may be omitted), with the time dependence
 of [`FieldMap2D`](@ref).
 """
-struct FieldMap3D <: FieldElement
-    table::FieldTable{SVector{6,Float64},3}
-    origin::SVector{3,Float64}
-    step::SVector{3,Float64}
-    scale::Float64
-    freq::Float64
-    phase::Float64
-    zedge::Float64
+struct FieldMap3D{T<:Real,F<:FieldTable} <: FieldElement
+    table::F
+    origin::SVector{3,T}
+    step::SVector{3,T}
+    scale::T
+    freq::T
+    phase::T
+    zedge::T
 end
 function FieldMap3D(x::AbstractVector, y::AbstractVector, z::AbstractVector; e=nothing, b=nothing,
                     scale::Real=1.0, freq::Real=0.0, phase::Real=0.0, zedge::Real=0.0)
@@ -396,8 +409,8 @@ function FieldMap3D(x::AbstractVector, y::AbstractVector, z::AbstractVector; e=n
     end
     at(f, c, I) = f === nothing ? 0.0 : Float64(f[c, I])
     table = [SVector(ntuple(c -> c <= 3 ? at(e, c, I) : at(b, c - 3, I), 6)) for I in CartesianIndices(dims)]
-    step = SVector(ntuple(d -> ((x, y, z)[d][end] - (x, y, z)[d][1]) / (dims[d] - 1), 3))
-    return FieldMap3D(FieldTable(table), SVector{3,Float64}(x[1], y[1], z[1]), step, scale, freq, phase, zedge)
+    step = SVector{3,Float64}(ntuple(d -> ((x, y, z)[d][end] - (x, y, z)[d][1]) / (dims[d] - 1), 3))
+    return FieldMap3D(FieldTable(table), SVector{3,Float64}(x[1], y[1], z[1]), step, Float64.((scale, freq, phase, zedge))...)
 end
 @inline zrange(el::FieldMap3D) = (el.zedge + el.origin[3], el.zedge + el.origin[3] + el.step[3] * (size(el.table, 3) - 1))
 @inline function phasor(el::FieldMap3D, t)
@@ -415,9 +428,9 @@ end
     i = clamp(unsafe_trunc(Int, _val(u)), 0, nx - 2)
     j = clamp(unsafe_trunc(Int, _val(v)), 0, ny - 2)
     k = clamp(unsafe_trunc(Int, _val(w)), 0, nz - 2)
-    wx = _cubic_weights(u - Float64(i))
-    wy = _cubic_weights(v - Float64(j))
-    wz = _cubic_weights(w - Float64(k))
+    wx = _cubic_weights(u - _index(u, i))
+    wy = _cubic_weights(v - _index(v, j))
+    wz = _cubic_weights(w - _index(w, k))
     a1, a2, a3, a4, a5, a6 = o, o, o, o, o, o
     @inbounds for kk in 1:4, jj in 1:4
         ik = clamp(k + kk - 1, 1, nz)
@@ -447,13 +460,13 @@ rotated by `yaw` about y, then `pitch` about x, then `roll` about z (radians). U
 it for misalignments, bends and beamlines that change direction. The field is cut
 off at the local radius `rmax`.
 """
-struct Placed{E<:FieldElement} <: FieldElement
+struct Placed{T<:Real,E<:FieldElement} <: FieldElement
     element::E
-    origin::SVector{3,Float64}
-    pitch::Float64
-    yaw::Float64
-    roll::Float64
-    rmax::Float64
+    origin::SVector{3,T}
+    pitch::T
+    yaw::T
+    roll::T
+    rmax::T
 end
 Placed(el::FieldElement; origin=(0.0, 0.0, 0.0), pitch::Real=0.0, yaw::Real=0.0, roll::Real=0.0, rmax::Real=1.0) =
     Placed(el, SVector{3,Float64}(origin), Float64(pitch), Float64(yaw), Float64(roll), Float64(rmax))

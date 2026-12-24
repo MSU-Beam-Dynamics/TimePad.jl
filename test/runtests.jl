@@ -2,7 +2,7 @@
 # Every file also runs alone, so they can be run at the same time.
 using Test
 
-const FILES = ["fields", "mapfiles", "tracking", "spacecharge", "emission", "impactt", "preinjector", "gradients", "surrogate", "trackpad"]
+const FILES = ["fields", "mapfiles", "tracking", "spacecharge", "emission", "impactt", "preinjector", "gradients", "surrogate", "trackpad", "device"]
 const CHOSEN = isempty(ARGS) ? FILES : ARGS
 
 @testset "TimePad" begin

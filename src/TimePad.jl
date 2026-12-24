@@ -9,6 +9,7 @@ and field maps, where time and not `s` is the natural independent variable.
 - [`value_and_gradient`](@ref) (`using Enzyme`): exact gradients of any function of the
   final bunch with respect to all settings, the bunch charge and the initial particles.
 - [`taylor_map`](@ref): Taylor maps of the external fields, by PolySeries.
+- [`with_device`](@ref) (`using Metal` or `using CUDA`): tracking on a GPU.
 - [`Surrogate`](@ref), [`train!`](@ref), [`replace_section`](@ref): learn a section and use
   the network in its place.
 """
@@ -20,6 +21,7 @@ using PolySeries
 using Random
 using StaticArrays
 
+include("numbers.jl")
 include("bunch.jl")
 include("axismap.jl")
 include("elements.jl")
@@ -53,7 +55,7 @@ This is the adjoint of the discrete time stepping, self-fields included, so it i
 for the tracked result and its cost does not depend on the number of settings. The step
 plan, the assignment to energy bins, and which particles are lost are held fixed. All
 states are kept if they fit into `memory` bytes; otherwise about `2√n` of `n` are kept,
-at the price of one more forward pass.
+at the price of one more forward pass. Gradients are computed on the processor only.
 """
 function value_and_gradient end
 
@@ -64,7 +66,7 @@ export to_plane, from_plane
 export AxisMap, axis_value, fourier_axis_map
 export FieldElement, RFField, SolenoidField, QuadrupoleField, DipoleField, SectorField, UniformField
 export FieldMap2D, FieldMap3D, Placed, Beamline, Knob, knob_values, with_knobs, field_at
-export SpaceCharge, Cathode, StepPlan, plan_steps, Simulation, Screen, propagate, propagate!, cut
+export SpaceCharge, Cathode, StepPlan, plan_steps, Simulation, with_device, Screen, propagate, propagate!, cut
 export linear_map, TaylorMap, taylor_map, linear_part, symplectic_defect
 export value_and_gradient
 export SectionData, section_data, Surrogate, train!, surrogate_errors, SurrogateSection, Pipeline, replace_section

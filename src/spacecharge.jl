@@ -7,7 +7,8 @@
 #   J. Qiang, S. Lidia, R. D. Ryne, C. Limborg-Deprey, PRST-AB 9, 044204 (2006).
 #
 # Everything is split into small functions over plain arrays, because each of them
-# is differentiated separately by TimePadEnzymeExt.
+# is differentiated separately by TimePadEnzymeExt. TimePadGPUExt runs the same functions on
+# a device, one particle or node at a time and with the number types of numbers.jl.
 
 """
     SpaceCharge(; grid=(32,32,32), shape=:tsc, bins=1, align=false)
@@ -37,7 +38,7 @@ const PAD = 1.0             # empty cells kept around the bunch on every side
 const DEPOSIT_BLOCKS = 8    # fixed, so results do not depend on the thread count
 
 # Layout of the geometry vector g: box corner (1:3), cell size (4:6), direction of
-# the mean momentum (7:9), then the mean γβ of each bin.
+# the mean momentum (7:9), then the mean γβ of each bin, NaN if it is empty.
 const NGEOM = 9
 
 struct ConvolutionPlan{F,B}
@@ -136,35 +137,8 @@ end
     return (a - n1 * (k - c), b - n2 * (k - c), n3 * c - n1 * a - n2 * b)
 end
 
-function geometry!(g, X, part, bin, sc::SpaceCharge)
-    nb = sc.bins
-    sx = 0.0
-    sy = 0.0
-    sz = 0.0
-    if sc.align
-        @inbounds for i in axes(X, 1)
-            bin[i] > 0 || continue
-            sx += part[i] * X[i, 2]
-            sy += part[i] * X[i, 4]
-            sz += part[i] * X[i, 6]
-        end
-    end
-    norm = sqrt(sx * sx + sy * sy + sz * sz)
-    n1, n2, n3 = sc.align ? (sx / norm, sy / norm, sz / norm) : (0.0, 0.0, 1.0)
-    x0, x1, y0, y1, z0, z1 = Inf, -Inf, Inf, -Inf, Inf, -Inf
-    @inbounds for i in axes(X, 1)
-        bin[i] > 0 || continue
-        x, y, z = X[i, 1], X[i, 3], X[i, 5]
-        if sc.align
-            x, y, z = _to_axis(n1, n2, n3, x, y, z)
-        end
-        x < x0 && (x0 = x)
-        x > x1 && (x1 = x)
-        y < y0 && (y0 = y)
-        y > y1 && (y1 = y)
-        z < z0 && (z0 = z)
-        z > z1 && (z1 = z)
-    end
+# The box around particles between x0 and x1, y0 and y1, z0 and z1.
+@inline function _set_box!(g, sc::SpaceCharge, x0, x1, y0, y1, z0, z1, n1, n2, n3)
     # A bunch that is flat in one direction still needs cells of finite size.
     floor_ = 1e-5 * max(x1 - x0, y1 - y0, z1 - z0) + 1e-12
     hx = max(x1 - x0, floor_) / (sc.grid[1] - 1 - 2PAD)
@@ -181,6 +155,39 @@ function geometry!(g, X, part, bin, sc::SpaceCharge)
         g[8] = n2
         g[9] = n3
     end
+    return nothing
+end
+
+function geometry!(g, X, part, bin, sc::SpaceCharge)
+    nb = sc.bins
+    sx = 0.0
+    sy = 0.0
+    sz = 0.0
+    if sc.align
+        @inbounds for i in axes(X, 1)
+            bin[i] > 0 || continue
+            sx += part[i] * X[i, 2]
+            sy += part[i] * X[i, 4]
+            sz += part[i] * X[i, 6]
+        end
+    end
+    norm = sqrt(sx * sx + sy * sy + sz * sz)
+    n1, n2, n3 = sc.align && norm > 0 ? (sx / norm, sy / norm, sz / norm) : (0.0, 0.0, 1.0)
+    x0, x1, y0, y1, z0, z1 = Inf, -Inf, Inf, -Inf, Inf, -Inf
+    @inbounds for i in axes(X, 1)
+        bin[i] > 0 || continue
+        x, y, z = X[i, 1], X[i, 3], X[i, 5]
+        if sc.align
+            x, y, z = _to_axis(n1, n2, n3, x, y, z)
+        end
+        x < x0 && (x0 = x)
+        x > x1 && (x1 = x)
+        y < y0 && (y0 = y)
+        y > y1 && (y1 = y)
+        z < z0 && (z0 = z)
+        z > z1 && (z1 = z)
+    end
+    _set_box!(g, sc, x0, x1, y0, y1, z0, z1, n1, n2, n3)
     @inbounds for b in 1:nb
         s = 0.0
         n = 0.0
@@ -189,7 +196,7 @@ function geometry!(g, X, part, bin, sc::SpaceCharge)
             s += part[i] * (sc.align ? n1 * X[i, 2] + n2 * X[i, 4] + n3 * X[i, 6] : X[i, 6])
             n += part[i]
         end
-        g[NGEOM+b] = n > 0 ? s / n : 0.0
+        g[NGEOM+b] = n > 0 ? s / n : NaN
     end
     return nothing
 end
@@ -201,7 +208,7 @@ end
     if shape == 1
         i = unsafe_trunc(Int, s)
         t = s - i
-        return i, 1.0 - t, t, 0.0
+        return i, 1.0 - t, t, zero(t)
     else
         i = unsafe_trunc(Int, s + 0.5)
         t = s - i
@@ -215,9 +222,12 @@ end
         if align
             x, y, z = _to_axis(g[7], g[8], g[9], x, y, z)
         end
-        return (x - g[1]) / g[4], (y - g[2]) / g[5], (z - g[3]) / g[6]
+        return _short(x - g[1]) / _short(g[4]), _short(y - g[2]) / _short(g[5]), _short(z - g[3]) / _short(g[6])
     end
 end
+
+# On a device many particles add to a node at the same time, see TimePadGPUExt.
+Base.@propagate_inbounds _deposit!(rho, q, i, j, k) = (rho[i, j, k] += q; nothing)
 
 function deposit!(rho, X, part, bin, b, g, sc::SpaceCharge, range)
     n = sc.shape + 1
@@ -231,9 +241,9 @@ function deposit!(rho, X, part, bin, b, g, sc::SpaceCharge, range)
             wc = part[i] * (c == 1 ? w1 : c == 2 ? w2 : w3)
             for bb in 1:n
                 wb = (bb == 1 ? v1 : bb == 2 ? v2 : v3) * wc
-                rho[iu+1, iv+bb, iw+c] += u1 * wb
-                rho[iu+2, iv+bb, iw+c] += u2 * wb
-                n == 3 && (rho[iu+3, iv+bb, iw+c] += u3 * wb)
+                _deposit!(rho, u1 * wb, iu + 1, iv + bb, iw + c)
+                _deposit!(rho, u2 * wb, iu + 2, iv + bb, iw + c)
+                n == 3 && _deposit!(rho, u3 * wb, iu + 3, iv + bb, iw + c)
             end
         end
     end
@@ -250,7 +260,8 @@ function gather!(F, X, bin, eb, g, sc::SpaceCharge, range)
         iu, u1, u2, u3 = _stencil(u, sc.shape)
         iv, v1, v2, v3 = _stencil(v, sc.shape)
         iw, w1, w2, w3 = _stencil(w, sc.shape)
-        e1, e2, e3, b1, b2 = 0.0, 0.0, 0.0, 0.0, 0.0
+        o = zero(u1)
+        e1, e2, e3, b1, b2 = o, o, o, o, o
         for c in 1:n
             wc = c == 1 ? w1 : c == 2 ? w2 : w3
             for bb in 1:n
@@ -265,10 +276,11 @@ function gather!(F, X, bin, eb, g, sc::SpaceCharge, range)
                 end
             end
         end
-        b3 = 0.0
+        b3 = o
         if sc.align
-            e1, e2, e3 = _from_axis(g[7], g[8], g[9], e1, e2, e3)
-            b1, b2, b3 = _from_axis(g[7], g[8], g[9], b1, b2, b3)
+            n1, n2, n3 = _short(g[7]), _short(g[8]), _short(g[9])
+            e1, e2, e3 = _from_axis(n1, n2, n3, e1, e2, e3)
+            b1, b2, b3 = _from_axis(n1, n2, n3, b1, b2, b3)
         end
         j = i - first_ + 1
         F[j, 1] = e1
@@ -377,6 +389,17 @@ function fill_charge!(padded, rho, reversed)
     return nothing
 end
 
+# Difference of the potential over two cells, one-sided at the faces of the box.
+Base.@propagate_inbounds function _potential_difference(phi, i, j, k, nx, ny, nz)
+    dx = i == 1 ? 4phi[2, j, k] - 3phi[1, j, k] - phi[3, j, k] :
+         i == nx ? 3phi[nx, j, k] - 4phi[nx-1, j, k] + phi[nx-2, j, k] : phi[i+1, j, k] - phi[i-1, j, k]
+    dy = j == 1 ? 4phi[i, 2, k] - 3phi[i, 1, k] - phi[i, 3, k] :
+         j == ny ? 3phi[i, ny, k] - 4phi[i, ny-1, k] + phi[i, ny-2, k] : phi[i, j+1, k] - phi[i, j-1, k]
+    dz = k == 1 ? 4phi[i, j, 2] - 3phi[i, j, 1] - phi[i, j, 3] :
+         k == nz ? 3phi[i, j, nz] - 4phi[i, j, nz-1] + phi[i, j, nz-2] : phi[i, j, k+1] - phi[i, j, k-1]
+    return dx, dy, dz
+end
+
 # Add the laboratory field of one bin. `direction` is +1 for the bunch and -1 for
 # its image, which moves the other way and so has the opposite magnetic field.
 function add_field!(eb, phi, g, b, coulomb, direction)
@@ -387,12 +410,7 @@ function add_field!(eb, phi, g, b, coulomb, direction)
     ay = -0.5 * coulomb * gamma / g[5]
     az = -0.5 * coulomb / (gamma * g[6])
     @inbounds for k in 1:nz, j in 1:ny, i in 1:nx
-        dx = i == 1 ? 4phi[2, j, k] - 3phi[1, j, k] - phi[3, j, k] :
-             i == nx ? 3phi[nx, j, k] - 4phi[nx-1, j, k] + phi[nx-2, j, k] : phi[i+1, j, k] - phi[i-1, j, k]
-        dy = j == 1 ? 4phi[i, 2, k] - 3phi[i, 1, k] - phi[i, 3, k] :
-             j == ny ? 3phi[i, ny, k] - 4phi[i, ny-1, k] + phi[i, ny-2, k] : phi[i, j+1, k] - phi[i, j-1, k]
-        dz = k == 1 ? 4phi[i, j, 2] - 3phi[i, j, 1] - phi[i, j, 3] :
-             k == nz ? 3phi[i, j, nz] - 4phi[i, j, nz-1] + phi[i, j, nz-2] : phi[i, j, k+1] - phi[i, j, k-1]
+        dx, dy, dz = _potential_difference(phi, i, j, k, nx, ny, nz)
         ex = ax * dx
         ey = ay * dy
         eb[1, i, j, k] += ex
@@ -444,7 +462,7 @@ function selffield!(w::SpaceChargeWork, X, part, bin, coulomb, image::Bool, thre
     geometry!(w.g, X, part, bin, w.sc)
     fill!(w.eb, 0.0)
     for b in 1:w.sc.bins
-        iszero(w.g[NGEOM+b]) && continue        # empty bin
+        isnan(w.g[NGEOM+b]) && continue         # empty bin
         charge!(w, X, part, bin, b, threaded)
         _pfor(k -> green_corners!(w.corner, w.g, b, k:k), size(w.corner, 3), threaded)
         fill_green!(w.green, w.corner, w.g, b)

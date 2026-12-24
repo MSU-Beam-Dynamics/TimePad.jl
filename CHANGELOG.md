@@ -20,8 +20,16 @@ uses [semantic versioning](https://semver.org/).
 - `FieldMap2D(path)` and `FieldMap3D(path)` for the field maps of GPT (GDF) and PARMELA (T7), with
   `read_gdf` and `read_t7`.
 - `SectorField`, a sector magnet with pole-face angles.
+- Tracking on Apple and NVIDIA GPUs: `with_device`, and `device` and `precision` of `Simulation`
+  (with Metal or CUDA). CUDA has not been run on a GPU yet.
+
+### Changed
+
+- Elements, `AxisMap` and `FieldTable` have type parameters for their numbers and tables, e.g.
+  `RFField{Float64,…}`. Constructors and results are the same.
 
 ### Fixed
 
+- A bunch, or an energy bin, exactly at rest had no space charge.
 - `plan_steps` limits a step also by the field in its middle. A map that began a rounding error
   ahead of the particle was entered with one long step, which gave a wrong energy and no error.

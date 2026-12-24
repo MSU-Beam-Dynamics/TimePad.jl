@@ -12,6 +12,7 @@ StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 
 [weakdeps]
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 TrackPad = "e7bec244-bd43-46ed-8fec-7dc091d24617"
 
 # Neither sister package is registered yet; resolve them from GitHub when
@@ -22,11 +23,13 @@ TrackPad = {url = "https://github.com/MSU-Beam-Dynamics/TrackPad.jl"}
 
 [extensions]
 TimePadEnzymeExt = "Enzyme"
+TimePadGPUExt = "KernelAbstractions"
 TimePadTrackPadExt = "TrackPad"
 
 [compat]
 Enzyme = "0.13"
 FFTW = "1.8"
+KernelAbstractions = "0.9.34, 0.10"
 PolySeries = "0.1"
 StaticArrays = "1.9"
 TrackPad = "0.2"
@@ -34,8 +37,9 @@ julia = "1.12"
 
 [extras]
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TrackPad = "e7bec244-bd43-46ed-8fec-7dc091d24617"
 
 [targets]
-test = ["Test", "Enzyme", "TrackPad"]
+test = ["Test", "Enzyme", "KernelAbstractions", "TrackPad"]
