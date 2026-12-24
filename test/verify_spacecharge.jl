@@ -82,3 +82,17 @@ end
     @test relative_rms(self_force(turned, SpaceCharge(align=true)) * R, one_) < 0.01
     @test relative_rms(self_force(turned, SpaceCharge()) * R, one_) > 0.05     # so align is needed
 end
+
+@testset "convolution" begin
+    # Exact, and with the same bits for any number of threads and in every plan.
+    for n in ((16, 24, 20), (64, 64, 128), (128, 128, 128))
+        a, b = randn(Xoshiro(1), n), randn(Xoshiro(2), n)
+        a[2:end, :, :] .= 0
+        a[:, 2:end, :] .= 0
+        a[:, :, 4:end] .= 0
+        exact = sum(a[1, 1, k] .* circshift(b, (0, 0, k - 1)) for k in 1:3)
+        results = [(o = zeros(n); TimePad.convolve!(o, a, b, TimePad.ConvolutionPlan(n, threads)); o) for threads in (1, 4, 3, 1)]
+        @test results[1] ≈ exact rtol = 1e-14
+        @test all(==(results[1]), results)
+    end
+end

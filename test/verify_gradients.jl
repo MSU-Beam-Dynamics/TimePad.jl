@@ -11,7 +11,7 @@ function check(sim, b, knobs, scales; tol=1e-5, xtol=1e-4)
     @test r.value == value(sim, b)
     @test r.bunch.X == propagate(b, sim)[1].X
     foreach(i -> (@test knob_error(sim, b, knobs, scales, r, i, STEPS) < tol), eachindex(knobs))
-    @test sim.spacecharge === nothing ? iszero(r.charge) : charge_error(sim, b, r, STEPS) < tol
+    @test sim.spacecharge === nothing && sim.csr === nothing && isempty(sim.wakes) ? iszero(r.charge) : charge_error(sim, b, r, STEPS) < tol
     @test start_error(sim, b, r, randn(Xoshiro(7), size(b.X)) .* [rms_size(b, j) for j in 1:6]', STEPS ./ 10) < xtol
     return r
 end
@@ -62,34 +62,54 @@ end
 @testset "spin" begin
     line = Beamline(:rf => RF, :sol => SOL, :steer => DipoleField(; bx=1e-3, by=2e-3, zedge=0.45, length=0.05, fringe=0.01))
     b = polarize!(gaussian_bunch(Xoshiro(1), 400; charge=100e-12, ek=3e5, sigma_x=1e-3, sigma_z=1e-3, emit_x=1e-6, sigma_ek=300.0), (0.6, 0.0, 0.7))
-    sim = Simulation(line, plan_steps(line, b; zstop=0.55, dz=5e-3); spacecharge=SpaceCharge(; grid=(12, 12, 12)))
+    b.X[:, 1] .+= 5e-4
+    plan, spacecharge = plan_steps(line, b; zstop=0.55, dz=5e-3), SpaceCharge(; grid=(12, 12, 12))
     # The mean spin, its spread and the size of the bunch.
     spread(spin) = sum(j -> sum(i -> spin[i, j]^2, axes(spin, 1)) / size(spin, 1) - (sum(i -> spin[i, j], axes(spin, 1)) / size(spin, 1))^2, 1:3)
     loss(X, alive, spin) = (p = polarization(spin, alive); p[1] - 2p[2] + 3p[3]^2 + 10 * spread(spin) + 100 * rms_size(X, alive, 1))
     value(sim, b) = (o = propagate(b, sim)[1]; loss(o.X, o.alive, o.spin))
     knobs, scales = [:rf => :scale, :rf => :phase, :sol => :scale, :steer => :by], [1e5, 0.1, 3e-3, 1e-4]
-    r = value_and_gradient(loss, sim, b; knobs)
-    # The bunch has the same bits. The order in which `sum` adds up is left to the compiler.
-    @test r.bunch.spin == propagate(b, sim)[1].spin && r.bunch.X == propagate(b, sim)[1].X
-    @test r.value ≈ value(sim, b) rtol = 1e-14
-    for i in eachindex(knobs)
-        v = knob_values(line, knobs)
-        f(h) = value(TimePad.with_knobs(sim, knobs, v .+ h .* scales[i] .* (eachindex(v) .== i)), b)
-        @test best_difference(f, r.knobs[i] * scales[i], STEPS) < 1e-5
+    wakes = [Wakefield(structure_wake(; iris=2e-3, gap=2e-3, period=4e-3)...; zedge=0.05, length=0.2, cells=32)]
+    @testset for sim in (Simulation(line, plan; spacecharge), Simulation(line, plan; spacecharge, wakes, csr=CSR(cells=32)))
+        r = value_and_gradient(loss, sim, b; knobs)
+        # The bunch has the same bits. The order in which `sum` adds up is left to the compiler.
+        @test r.bunch.spin == propagate(b, sim)[1].spin && r.bunch.X == propagate(b, sim)[1].X
+        @test r.value ≈ value(sim, b) rtol = 1e-14
+        for i in eachindex(knobs)
+            v = knob_values(line, knobs)
+            f(h) = value(TimePad.with_knobs(sim, knobs, v .+ h .* scales[i] .* (eachindex(v) .== i)), b)
+            @test best_difference(f, r.knobs[i] * scales[i], STEPS) < 1e-5
+        end
+        @test best_difference(h -> (c = copy(b); c.charge *= 1 + h; value(sim, c)), r.charge * b.charge, STEPS) < 1e-5
+        V = randn(Xoshiro(7), size(b.X)) .* [rms_size(b, j) for j in 1:6]'
+        @test best_difference(h -> (c = copy(b); c.X .+= h .* V; value(sim, c)), sum(r.X .* V), STEPS ./ 10) < 1e-4
+        V = randn(Xoshiro(8), size(b.spin))
+        @test best_difference(h -> (c = copy(b); c.spin .+= h .* V; value(sim, c)), sum(r.spin .* V), STEPS) < 1e-6
+        # The same with few states in memory, and in pieces.
+        for other in (value_and_gradient(loss, sim, b; knobs, memory=10^6), value_and_gradient(loss, TimePad.Pipeline(cut(sim, 0.3)), b; knobs))
+            @test other.knobs ≈ r.knobs rtol = 1e-12
+            @test other.spin ≈ r.spin rtol = 1e-12
+        end
+        # A loss of the coordinates does not see the spin.
+        plain = value_and_gradient((X, alive) -> rms_size(X, alive, 1), sim, b; knobs)
+        @test iszero(plain.spin) && plain.knobs == value_and_gradient((X, alive) -> rms_size(X, alive, 1), sim, polarize!(copy(b), nothing); knobs).knobs
     end
-    @test best_difference(h -> (c = copy(b); c.charge *= 1 + h; value(sim, c)), r.charge * b.charge, STEPS) < 1e-5
-    V = randn(Xoshiro(7), size(b.X)) .* [rms_size(b, j) for j in 1:6]'
-    @test best_difference(h -> (c = copy(b); c.X .+= h .* V; value(sim, c)), sum(r.X .* V), STEPS ./ 10) < 1e-4
-    V = randn(Xoshiro(8), size(b.spin))
-    @test best_difference(h -> (c = copy(b); c.spin .+= h .* V; value(sim, c)), sum(r.spin .* V), STEPS) < 1e-6
-    # The same with few states in memory, and in pieces.
-    for other in (value_and_gradient(loss, sim, b; knobs, memory=10^6), value_and_gradient(loss, TimePad.Pipeline(cut(sim, 0.3)), b; knobs))
-        @test other.knobs ≈ r.knobs rtol = 1e-12
-        @test other.spin ≈ r.spin rtol = 1e-12
+end
+
+@testset "wakefields and CSR" begin
+    line = Beamline(:rf => RF, :bend => SectorField(; by=0.0105, zedge=0.3, length=0.1, angle=0.5, fringe=0.01))
+    b = gaussian_bunch(Xoshiro(1), 500; charge=200e-12, ek=3e5, sigma_x=1e-3, sigma_z=1e-3, emit_x=1e-6, sigma_ek=300.0)
+    b.X[:, 1] .+= 5e-4
+    plan = plan_steps(line, b; zstop=0.5, dz=5e-3)
+    # Far stronger than in a real structure, so that the wakes dominate the change of the bunch.
+    wakes = [Wakefield(structure_wake(; iris=2e-3, gap=2e-3, period=4e-3)...; zedge=0.05, length=0.2, cells=32),
+             Wakefield(WakeTable([0.0, 5e-3, 0.1], [2e15, 1e14, 0.0]); zedge=0.1, length=0.1, cells=32)]
+    knobs, scales = [:rf => :scale, :rf => :phase, :bend => :by], [1e5, 0.1, 1e-4]
+    for (spacecharge, wakes, csr) in ((nothing, wakes, nothing), (nothing, Wakefield[], CSR(cells=32)), (SpaceCharge(; grid=(12, 12, 12)), wakes, CSR(cells=32)))
+        sim = Simulation(line, plan; spacecharge, wakes, csr)
+        @test value(sim, b) != value(Simulation(line, plan; spacecharge), b)
+        check(sim, b, knobs, scales)
     end
-    # A loss of the coordinates does not see the spin.
-    plain = value_and_gradient((X, alive) -> rms_size(X, alive, 1), sim, b; knobs)
-    @test iszero(plain.spin) && plain.knobs == value_and_gradient((X, alive) -> rms_size(X, alive, 1), sim, polarize!(copy(b), nothing); knobs).knobs
 end
 
 @testset "field maps" begin

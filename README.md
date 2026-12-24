@@ -8,7 +8,8 @@ together.
 
 - **Tracking** by the method of IMPACT-T: drift–kick–drift with the Boris rotation, and
   quasi-static space charge from integrated Green functions, with energy bins and the
-  image charge of a cathode.
+  image charge of a cathode. Wakefields of structures and pipes, and coherent synchrotron
+  radiation in bends.
 - **Spin** precession of every particle in all these fields.
 - **Gradients** of any function of the final bunch with respect to all settings, the bunch charge
   and every initial coordinate, in one pass (Enzyme).
@@ -73,6 +74,33 @@ The space-charge box follows the outermost particles, so the result has kinks wh
 particle becomes the outermost. A finite-difference check disagrees when its step crosses one;
 use a smaller step.
 
+## Wakefields and CSR
+
+```julia
+linac = Wakefield(structure_wake(; iris=13e-3, gap=29e-3, period=35e-3)...; zedge=1.0, length=3.0)
+pipe  = Wakefield(resistive_wall_wake(; radius=10e-3, conductivity=5.8e7)...; zedge=4.0, length=2.0)
+sim   = Simulation(line, plan; spacecharge, wakes=[linac, pipe], csr=CSR())
+```
+
+Both act through the line density of the bunch. Gradients, GPUs, `cut` and `Pipeline` work with
+them, and each adds 10 to 30% to the time of a step with a 32³ grid.
+
+- A wake is any function of the distance behind a point charge, or a `WakeTable`: longitudinal,
+  and transverse for the dipole. Such wakes assume a bunch at nearly the speed of light.
+- `CSR` computes the field of a line charge along the path of the reference particle, at any
+  energy, with the transients at both ends of a bend and in the drift behind it. It replaces
+  the usual formulas for γ → ∞ and becomes equal to them. The bunch has no width in this
+  model, it keeps its shape while the radiation catches up, and there is no shielding by the
+  chamber and no transverse force.
+- Checked against exact solutions: on a circle the bunch loses the power it radiates within
+  10⁻⁷ (γ = 1.05 to 10), and over a whole bend with the drift behind it within 3·10⁻⁴ (γ = 1.6
+  and 3). Wakes agree with sums over all pairs of particles. CSR has not been compared with
+  another code or with measurements.
+- A surrogate has to learn these forces whole, since `linear_map` leaves them out. In a test
+  with 48 bunches it reproduced rms sizes and momentum spreads within 5% where a wake changed
+  `uz` by up to 5 times its initial rms, within 12% at 18 times, and failed at 50 times. Look
+  at `surrogate_errors` for bunches it has not seen.
+
 ## Spin
 
 ```julia
@@ -85,12 +113,14 @@ g = value_and_gradient((X, alive, spin) -> polarization(spin, alive)[3], sim, bu
 
 A bunch with spins carries an `N×3` matrix `bunch.spin`: the spin of each particle in its rest
 frame, along the axes of the laboratory. It turns by the equation of Thomas, Bargmann, Michel and
-Telegdi in the external fields and the self-field, second order in the step, and its length stays
-the same. Spins do not act on the orbit. All this works on a GPU as well, except the gradient,
-and a `Screen` records the spins.
+Telegdi in the external fields, the self-field, wakefields and CSR, second order in the step, and
+its length stays the same. Spins do not act on the orbit. All this works on a GPU as well, except
+the gradient, and a `Screen` records the spins.
 
 - Electrons, positrons, protons and antiprotons have their anomaly. Any other species needs it:
   `Species(mass, charge, (g - 2) / 2)`.
+- A transverse wake is known only as a force, and is taken for an electric field. If all of it were
+  magnetic, the spin would turn by (1 + G)/γ of the deflection more, where G is the anomaly.
 - Not included are the force of a field gradient on the magnetic moment, and depolarisation by
   radiation or by collisions.
 - A surrogate refuses a bunch with spins. Taylor maps are maps of the orbit only.
@@ -112,8 +142,9 @@ its device: `cut`, `with_knobs`, `section_data`, `Pipeline`. Bunches and results
 arrays, and a surrogate, the statistics and the gradients are computed on the processor;
 `value_and_gradient` refuses a simulation with a device, so give it `with_device(gpu, nothing)`.
 
-**CUDA has not been run yet**, because no NVIDIA GPU was at hand. Its compiler accepts all kernels,
-checked up to the final code generation. Please run the tests below before relying on it. Metal was tested on an M3 Max.
+Metal was tested on an M3 Max. On an NVIDIA GPU all tests below passed before wakefields, CSR
+and spin were added; their kernels compile for CUDA but have not been run there. That GPU took 0.45 ms per step
+for 10⁵ particles and a 32³ grid, 3.3 ms for 10⁶ and 32³, and 2.6 ms for 10⁶ and 64³.
 
 Time per step in ms, with space charge, on an M3 Max (GPU with Metal, processor with 12 threads):
 
@@ -268,9 +299,10 @@ the axis. TimePad has not been compared with results of GPT, or with measurement
 
 ## Not included
 
-Gradients on a GPU, wakefields and CSR, collisions between particles, ionisation, and conducting
-boundaries other than a flat cathode at `z = 0`. Space charge assumes that the velocities
-within a bunch, or within an energy bin, differ little from their mean.
+Gradients on a GPU, collisions between particles, ionisation, long-range wakes, shielding of CSR
+and its transverse force, and conducting boundaries other than a flat cathode at `z = 0`. Space
+charge assumes that the velocities within a bunch, or within an energy bin, differ little from
+their mean.
 
 ## Tests
 

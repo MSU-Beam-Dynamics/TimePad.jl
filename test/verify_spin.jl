@@ -109,6 +109,47 @@ end
     @test maximum(abs, expected) > 1e-9
 end
 
+@testset "wakefields and CSR" begin
+    # A wake along the momentum turns no spin. One across it, as an electric field, turns the spin
+    # by (G + 1/(γ+1))·β times the momentum it gives.
+    n = 2000
+    u = 1.5
+    gamma = sqrt(1 + u^2)
+    r = Xoshiro(4)
+    b = Bunch(hcat(fill(1e-3, n), zeros(n), fill(-5e-4, n), zeros(n), 1e-3 .* randn(r, n), fill(u, n)); charge=1e-9, species=PROTON)
+    polarize!(b, (0, 0, 1))
+    along(w) = propagate(b, Simulation(Beamline(), uniform(100, 1e-9); wakes=[w]))[1]
+    o = along(Wakefield(s -> 1e17 * exp(-s / 1e-3); zedge=0.05, length=0.1))
+    @test maximum(abs.(o.X[:, 6] .- u)) > 1e-4 && o.spin == b.spin
+    o = along(Wakefield(nothing, s -> 1e20 * s / 1e-3 * exp(-s / 1e-3); zedge=0.05, length=0.1))
+    @test 1e-4 < maximum(abs, o.X[:, 2]) < 1e-2
+    expected = (PROTON.anomaly + 1 / (gamma + 1)) * u / gamma .* o.X[:, [2, 4]]
+    @test o.spin[:, 1:2] ≈ expected rtol = 1e-4
+
+    # In a uniform magnetic field the spin gains the angle G·(q/m)·B·t on the momentum, at any
+    # energy. CSR changes the energy, but that angle only in second order: it acts along the
+    # path of the reference particle, from which it drives the bunch away.
+    species, u, by = Species(ELECTRON.mass, -1.0, PROTON.anomaly), 3.0, 0.02
+    radius = u * species.mass / C_LIGHT / by
+    phi = 1e-3 / radius .* randn(r, n)
+    b = Bunch(hcat(radius .* (1 .- cos.(phi)), u .* sin.(phi), zeros(n, 2), radius .* sin.(phi), u .* cos.(phi)); charge=2e-8, species)
+    polarize!(b, b.X[:, [2, 4, 6]] ./ u)
+    line = Beamline(:f => UniformField(; b=(0, by, 0)))
+    plan = plan_steps(line, b; zstop=0.1, dz=5e-4)
+    angle(o) = atan.(o.spin[:, 1], o.spin[:, 3]) .- atan.(o.X[:, 2], o.X[:, 6])
+    free = propagate(b, Simulation(line, plan))[1]
+    turn = -species.anomaly * species.charge * C_LIGHT^2 / species.mass * by * sum(plan.dts)
+    @test turn > 2 && maximum(abs, rem2pi.(angle(free) .- turn, RoundNearest)) < 1e-4
+    (change1, error1), (change2, error2) = map((2e-8, 1e-8)) do charge
+        b.charge = charge
+        o = propagate(b, Simulation(line, plan; csr=CSR()))[1]
+        (maximum(abs, hypot.(o.X[:, 2], o.X[:, 6]) ./ u .- 1), maximum(abs, rem2pi.(angle(o) .- angle(free), RoundNearest)))
+    end
+    @test change1 > 1e-2 && error1 < 1e-4
+    @test change1 / change2 ≈ 2 rtol = 0.01
+    @test error1 / error2 ≈ 4 rtol = 0.02
+end
+
 @testset "bunches with spin" begin
     line = Beamline(:rf => RFField(AxisMap(z -> exp(-(z / 0.03)^2), -0.12, 0.12); scale=1e6, freq=400e6, phase=1.2, zedge=0.15),
                     :s => SolenoidField(; b0=0.05, length=0.05, radius=0.02, center=0.3); aperture=8e-3)
@@ -147,6 +188,19 @@ end
     split = Screen(0.45)
     propagate(p, TimePad.Pipeline(cut(sim, 0.2, 0.41)); screens=[split])
     @test isequal(split.spin, screen.spin) && isequal(split.data, screen.data)
+
+    # All this holds with wakefields and CSR, which turn the spins too.
+    line = Beamline(:bend => SectorField(; by=0.0105, zedge=0.3, length=0.1, angle=0.5, fringe=0.01), :s => line[:s])
+    plan = plan_steps(line, b; zstop=0.6, dz=4e-3)
+    wakes = [Wakefield(structure_wake(; iris=2e-3, gap=2e-3, period=4e-3)...; zedge=0.05, length=0.2, origin=(5e-4, 0.0, 0.0))]
+    all_ = (; spacecharge=sim.spacecharge, wakes, csr=CSR())
+    sim = Simulation(line, plan; all_...)
+    o = propagate(p, sim)[1]
+    @test o.X == propagate(b, sim)[1].X
+    @test maximum(abs, o.spin .- propagate(p, Simulation(line, plan; spacecharge=sim.spacecharge))[1].spin) > 1e-3
+    @test all(i -> norm(o.spin[i, :]) ≈ hypot(0.3, 0.8), 1:length(o))
+    @test propagate(p, Simulation(line, plan; all_..., threaded=false))[1].spin == o.spin
+    @test foldl((c, piece) -> propagate(c, piece)[1], cut(sim, 0.2, 0.41); init=p).spin == o.spin
 
     # From a cathode: nothing turns before the emission.
     gun = Beamline(:gun => RFField(AxisMap(z -> 1 / (1 + exp((z - 0.05) / 0.004)), 0.0, 0.1); scale=-6e6, freq=0.0), :m => UniformField(; b=(0.0, 0.0, 0.01)))

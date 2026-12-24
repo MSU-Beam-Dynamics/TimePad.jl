@@ -8,9 +8,10 @@ steps, and the FFTs need no Enzyme rule: their adjoint is written out below.
 module TimePadEnzymeExt
 
 using TimePad
-using TimePad: Workspace, SpaceChargeWork, StepInfo, NGEOM, DEPOSIT_BLOCKS, AxisMap, FieldTable,
+using TimePad: Workspace, SpaceChargeWork, LineWork, StepInfo, NGEOM, DEPOSIT_BLOCKS, AxisMap, FieldTable,
                begin_step!, step!, find_losses!, finish_step!, first_drift!, geometry!, deposit!, charge!, selffield!,
-               green_corners!, image_corners!, fill_green!, fill_green_image!, fill_charge!, convolve!, add_field!,
+               green_corners!, image_corners!, fill_green!, fill_green_image!, fill_charge!, convolve!, _transform!, _inverse!, add_field!,
+               linefields!, line_geometry!, line_deposit!, line_field!, _line_effects,
                _pfor, _block, _copy, _chunk, _check_start, C_LIGHT, CHUNK,
                apply_shears!, condition!, prepare!, Prepared, shears, uses_surrogate, _ncoef,
                SVector, SMatrix, StaticArray, Random
@@ -46,7 +47,19 @@ function SelfFieldShadow(w::SpaceChargeWork)
         [z(w.g) for _ in 1:tasks], [z(w.eb) for _ in 1:DEPOSIT_BLOCKS], [z(w.rho) for _ in 1:DEPOSIT_BLOCKS], z(w.plan.ahat))
 end
 
-struct AdjointWork{G,S}
+struct LineShadow
+    g::Matrix{Float64}
+    rho::Array{Float64,3}
+    field::Array{Float64,3}
+    # one copy per task
+    g_task::Vector{Matrix{Float64}}
+    field_task::Vector{Array{Float64,3}}
+    blocks::Vector{Matrix{Float64}}
+end
+LineShadow(w::LineWork) = LineShadow(zero(w.g), zero(w.rho), zero(w.field), [zero(w.g) for _ in 1:DEPOSIT_BLOCKS],
+                                     [zero(w.field) for _ in 1:DEPOSIT_BLOCKS], [zero(b) for b in w.blocks])
+
+struct AdjointWork{G,S,L}
     mid::Matrix{Float64}            # coordinates at the middle of the step
     scratch::Matrix{Float64}
     spin::Union{Nothing,Matrix{Float64}}
@@ -55,11 +68,13 @@ struct AdjointWork{G,S}
     dfields::Vector{Matrix{Float64}}
     dgroups::Vector{G}              # one shadow of the beamline per task
     sc::S
+    lines::L
 end
 function AdjointWork(sim::Simulation, w::Workspace, b::Bunch)
     n = length(b)
     return AdjointWork(zeros(n, 6), zeros(n, 6), _copy(b.spin), zeros(n), [zeros(CHUNK, 6) for _ in 1:DEPOSIT_BLOCKS], [zeros(CHUNK, 6) for _ in 1:DEPOSIT_BLOCKS],
-        [Enzyme.make_zero(sim.line.groups) for _ in 1:DEPOSIT_BLOCKS], w.sc === nothing ? nothing : SelfFieldShadow(w.sc))
+        [Enzyme.make_zero(sim.line.groups) for _ in 1:DEPOSIT_BLOCKS], w.sc === nothing ? nothing : SelfFieldShadow(w.sc),
+        w.lines === nothing ? nothing : LineShadow(w.lines))
 end
 
 _dup(x, dx) = Duplicated(x, dx)
@@ -69,13 +84,13 @@ _dup(x::Tuple{}, dx) = Const(x)
 # dL/d(a), dL/d(b) for out = convolve(a, b), given dL/d(out).
 function convolve_adjoint!(da, db, dout, a, b, p, chat)
     scale = 1 / length(dout)
-    mul!(chat, p.forward, dout)
-    mul!(p.bhat, p.forward, b)
+    _transform!(chat, dout, p)
+    _transform!(p.bhat, b, p)
     @. p.bhat = conj(p.bhat) * chat * scale
-    mul!(da, p.backward, p.bhat)
-    mul!(p.ahat, p.forward, a)
+    _inverse!(da, p.bhat, p)
+    _transform!(p.ahat, a, p)
     @. p.ahat = conj(p.ahat) * chat * scale
-    mul!(db, p.backward, p.ahat)
+    _inverse!(db, p.ahat, p)
     return nothing
 end
 
@@ -129,6 +144,30 @@ function selffield_adjoint!(dX, dpart, d::SelfFieldShadow, w::SpaceChargeWork, X
     return dcoulomb
 end
 
+# Reverse of linefields!: from d.field and d.g to `dX`, `dpart` and the charge factor, whose
+# derivative is returned. The kernels are constants.
+function linefields_adjoint!(dX, dpart, d::LineShadow, w::LineWork, X, part, status, coulomb, threaded)
+    dcoulomb = 0.0
+    n = size(X, 1)
+    fill!(d.rho, 0.0)
+    for (k, (f, kernel)) in enumerate(zip(w.frames, w.kernels))
+        grad = Enzyme.autodiff(REVERSE, Const(line_field!), Const, Duplicated(w.field, d.field), Duplicated(w.rho, d.rho),
+                               Duplicated(w.g, d.g), Const(k), Const(f.cells), Const(kernel.lag), Const(kernel.longitudinal),
+                               Const(kernel.transverse), Active(coulomb))[1]
+        dcoulomb += grad[9]
+        _pfor(DEPOSIT_BLOCKS, threaded) do b
+            fill!(d.g_task[b], 0.0)
+            copyto!(d.blocks[b], @view d.rho[:, :, k])
+            Enzyme.autodiff(REVERSE, Const(line_deposit!), Const, Duplicated(w.blocks[b], d.blocks[b]), Duplicated(X, dX),
+                            Duplicated(part, dpart), Const(status), Duplicated(w.g, d.g_task[b]), Const(k), Const(f),
+                            Const(_block(n, DEPOSIT_BLOCKS, b)))
+        end
+        foreach(b -> d.g .+= d.g_task[b], 1:DEPOSIT_BLOCKS)
+        Enzyme.autodiff(REVERSE, Const(line_geometry!), Const, Duplicated(w.g, d.g), Const(k), Duplicated(X, dX), Const(status), Const(f))
+    end
+    return dcoulomb
+end
+
 # Turn dX and dspin from the derivatives at the end of a step into those at its start, `X` and
 # `spin`. Returns the derivative with respect to the charge factor.
 function step_adjoint!(dX, dspin, a::AdjointWork, X, spin, w::Workspace, sim::Simulation, s::StepInfo)
@@ -144,20 +183,38 @@ function step_adjoint!(dX, dspin, a::AdjointWork, X, spin, w::Workspace, sim::Si
         selffield!(w.sc, a.mid, w.part, w.status, s.coulomb, s.image, threaded)
         eb, g, sc = w.sc.eb, w.sc.g, w.sc.sc
     end
+    lf, lg, frames = nothing, nothing, nothing
+    if s.lines
+        linefields!(w.lines, _line_effects(sim), sim.plan, s.step, a.mid, w.part, w.status, s.coulomb, threaded)
+        lf, lg, frames = w.lines.field, w.lines.g, w.lines.frames
+    end
     copyto!(a.scratch, a.mid)
     spin === nothing || copyto!(a.spin, spin)
     groups = sim.line.groups
     _pfor(DEPOSIT_BLOCKS, threaded) do k
         deb, dg = s.selffield ? (a.sc.eb_task[k], a.sc.g_task[k]) : (nothing, nothing)
         s.selffield && (fill!(deb, 0.0); fill!(dg, 0.0))
+        dlf, dlg = s.lines ? (a.lines.field_task[k], a.lines.g_task[k]) : (nothing, nothing)
+        s.lines && (fill!(dlf, 0.0); fill!(dlg, 0.0))
         for c in _block(chunks, DEPOSIT_BLOCKS, k)
             fill!(a.dfields[k], 0.0)
             Enzyme.autodiff(REVERSE, Const(finish_step!), Const, Duplicated(a.scratch, dX), _dup(a.spin, dspin), Duplicated(w.part, a.dpart),
                             Duplicated(a.fields[k], a.dfields[k]), Const(w.status), _dup(groups, a.dgroups[k]), _dup(eb, deb), _dup(g, dg), Const(sc),
+                            _dup(lf, dlf), _dup(lg, dlg), Const(frames),
                             Const(s.t + s.dt / 2), Const(s.h), Const(half), Const(s.beta), Const(s.anomaly), Const(_chunk(n, c)))
         end
     end
     dcoulomb = 0.0
+    if s.lines
+        d = a.lines
+        d.field .= d.field_task[1]
+        d.g .= d.g_task[1]
+        for k in 2:DEPOSIT_BLOCKS
+            d.field .+= d.field_task[k]
+            d.g .+= d.g_task[k]
+        end
+        dcoulomb += linefields_adjoint!(dX, a.dpart, d, w.lines, a.mid, w.part, w.status, s.coulomb, threaded)
+    end
     if s.selffield
         d = a.sc
         fill!(d.g, 0.0)
@@ -168,7 +225,7 @@ function step_adjoint!(dX, dspin, a::AdjointWork, X, spin, w::Workspace, sim::Si
             end
         end
         foreach(k -> d.g .+= d.g_task[k], 1:DEPOSIT_BLOCKS)
-        dcoulomb = selffield_adjoint!(dX, a.dpart, d, w.sc, a.mid, w.part, w.status, s.coulomb, s.image, threaded)
+        dcoulomb += selffield_adjoint!(dX, a.dpart, d, w.sc, a.mid, w.part, w.status, s.coulomb, s.image, threaded)
     end
     copyto!(a.scratch, X)
     _pfor(chunks, threaded) do c
@@ -201,7 +258,7 @@ function record(sim::Simulation, bunch::Bunch, w::Workspace, memory)
     for (i, dt) in enumerate(sim.plan.dts)
         (i - 1) % stride == 0 && (push!(states, copy(b.X)); push!(spins, _copy(b.spin)))
         push!(times, b.t)
-        info = begin_step!(w, sim, b.X, b.alive, b.charge, b.species, b.t, dt)
+        info = begin_step!(w, sim, b.X, b.alive, b.charge, b.species, b.t, i)
         step!(b.X, b.spin, w, sim, info)
         find_losses!(b.alive, b.X, w.status, sim)
         for p in eachindex(lost)
@@ -220,7 +277,7 @@ function pull_back!(dX, dspin, tape::Tape, sim::Simulation, w::Workspace)
     npart = length(bunch)
     a = AdjointWork(sim, w, bunch)
     alive = similar(bunch.alive)
-    info(X, i) = begin_step!(w, sim, X, alive .= tape.lost .>= i, bunch.charge, bunch.species, tape.times[i], sim.plan.dts[i])
+    info(X, i) = begin_step!(w, sim, X, alive .= tape.lost .>= i, bunch.charge, bunch.species, tape.times[i], i)
     dcoulomb = 0.0
     segment = [zeros(npart, 6) for _ in 2:tape.stride]
     spin_segment = [_copy(bunch.spin) for _ in 2:tape.stride]
