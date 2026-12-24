@@ -11,7 +11,7 @@ function check(sim, b, knobs, scales; tol=1e-5, xtol=1e-4)
     @test r.value == value(sim, b)
     @test r.bunch.X == propagate(b, sim)[1].X
     foreach(i -> (@test knob_error(sim, b, knobs, scales, r, i, STEPS) < tol), eachindex(knobs))
-    @test sim.spacecharge === nothing ? iszero(r.charge) : charge_error(sim, b, r, STEPS) < tol
+    @test sim.spacecharge === nothing && sim.csr === nothing && isempty(sim.wakes) ? iszero(r.charge) : charge_error(sim, b, r, STEPS) < tol
     @test start_error(sim, b, r, randn(Xoshiro(7), size(b.X)) .* [rms_size(b, j) for j in 1:6]', STEPS ./ 10) < xtol
     return r
 end
@@ -57,6 +57,22 @@ end
     b = gaussian_bunch(Xoshiro(1), 400; charge=50e-12, ek=3e5, sigma_x=1e-3, sigma_z=1e-3, emit_x=1e-6)
     sim = Simulation(line, plan_steps(line, b; zstop=0.3, dz=4e-3); spacecharge=SpaceCharge(; grid=(12, 12, 12), align=true))
     check(sim, b, [:bend => :by, :bend => :angle, :bend => :e1, :bend => :e2, :bend => :fringe], [1e-4, 1e-2, 1e-2, 1e-2, 1e-3])
+end
+
+@testset "wakefields and CSR" begin
+    line = Beamline(:rf => RF, :bend => SectorField(; by=0.0105, zedge=0.3, length=0.1, angle=0.5, fringe=0.01))
+    b = gaussian_bunch(Xoshiro(1), 500; charge=200e-12, ek=3e5, sigma_x=1e-3, sigma_z=1e-3, emit_x=1e-6, sigma_ek=300.0)
+    b.X[:, 1] .+= 5e-4
+    plan = plan_steps(line, b; zstop=0.5, dz=5e-3)
+    # Far stronger than in a real structure, so that the wakes dominate the change of the bunch.
+    wakes = [Wakefield(structure_wake(; iris=2e-3, gap=2e-3, period=4e-3)...; zedge=0.05, length=0.2, cells=32),
+             Wakefield(WakeTable([0.0, 5e-3, 0.1], [2e15, 1e14, 0.0]); zedge=0.1, length=0.1, cells=32)]
+    knobs, scales = [:rf => :scale, :rf => :phase, :bend => :by], [1e5, 0.1, 1e-4]
+    for (spacecharge, wakes, csr) in ((nothing, wakes, nothing), (nothing, Wakefield[], CSR(cells=32)), (SpaceCharge(; grid=(12, 12, 12)), wakes, CSR(cells=32)))
+        sim = Simulation(line, plan; spacecharge, wakes, csr)
+        @test value(sim, b) != value(Simulation(line, plan; spacecharge), b)
+        check(sim, b, knobs, scales)
+    end
 end
 
 @testset "field maps" begin

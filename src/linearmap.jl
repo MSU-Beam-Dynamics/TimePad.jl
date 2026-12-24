@@ -130,7 +130,7 @@ end
 Centroid of `bunch` after `sim` and the 6×6 matrix that maps deviations from the centroid,
 including the linear self-field of the uniform ellipsoid with the same rms sizes. This is
 an rms-envelope model of the section: `matrix * Σ * matrix'` is the final covariance matrix. It
-takes a small fraction of a second and has no emittance growth.
+takes a small fraction of a second and has no emittance growth. Wakefields and CSR are left out.
 
 The bunch must have left the cathode, whose image charge is not included, and travel along z.
 """

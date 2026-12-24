@@ -6,6 +6,7 @@ charge, the companion of TrackPad.jl for injectors: DC and RF guns, bunchers, so
 and field maps, where time and not `s` is the natural independent variable.
 
 - [`Bunch`](@ref), [`Beamline`](@ref), [`Simulation`](@ref), [`propagate`](@ref): tracking.
+- [`SpaceCharge`](@ref), [`Wakefield`](@ref), [`CSR`](@ref): forces of the bunch on itself.
 - [`value_and_gradient`](@ref) (`using Enzyme`): exact gradients of any function of the
   final bunch with respect to all settings, the bunch charge and the initial particles.
 - [`taylor_map`](@ref): Taylor maps of the external fields, by PolySeries.
@@ -27,6 +28,7 @@ include("axismap.jl")
 include("elements.jl")
 include("mapfiles.jl")
 include("spacecharge.jl")
+include("wakefields.jl")
 include("simulation.jl")
 include("taylormap.jl")
 include("linearmap.jl")
@@ -66,6 +68,7 @@ export to_plane, from_plane
 export AxisMap, axis_value, fourier_axis_map
 export FieldElement, RFField, SolenoidField, QuadrupoleField, DipoleField, SectorField, UniformField
 export FieldMap2D, FieldMap3D, Placed, Beamline, Knob, knob_values, with_knobs, field_at
+export Wakefield, CSR, WakeTable, structure_wake, resistive_wall_wake
 export SpaceCharge, Cathode, StepPlan, plan_steps, Simulation, with_device, Screen, propagate, propagate!, cut
 export linear_map, TaylorMap, taylor_map, linear_part, symplectic_defect
 export value_and_gradient

@@ -24,16 +24,19 @@ end
 A fixed sequence of time steps. `zref[n+1]` is where the reference particle is after
 step `n`; it only serves to translate positions into steps. The plan is made once and
 then kept while settings vary, so that a simulation is one fixed, differentiable
-function of its settings. See [`plan_steps`](@ref).
+function of its settings. See [`plan_steps`](@ref), which also records the path of the
+reference particle, needed for [`CSR`](@ref).
 """
 struct StepPlan
     t0::Float64
     dts::Vector{Float64}
     zref::Vector{Float64}
-    function StepPlan(t0, dts, zref)
+    path::Union{Nothing,ReferencePath}
+    offset::Int                     # steps of `path` before the first of this plan
+    function StepPlan(t0, dts, zref, path=nothing, offset=0)
         length(zref) == length(dts) + 1 || throw(DimensionMismatch("zref needs one more entry than dts"))
         all(>(0), dts) || throw(ArgumentError("time steps must be positive"))
-        return new(t0, dts, zref)
+        return new(t0, dts, zref, path, offset)
     end
 end
 Base.length(p::StepPlan) = length(p.dts)
@@ -42,10 +45,12 @@ Base.show(io::IO, p::StepPlan) = print(io, "StepPlan(", length(p), " steps, t = 
     " s, z = ", p.zref[1], " … ", p.zref[end], " m)")
 
 """
-    Simulation(line, plan; spacecharge=nothing, cathode=nothing, threaded=true,
-               device=nothing, precision=nothing)
+    Simulation(line, plan; spacecharge=nothing, cathode=nothing, wakes=[], csr=nothing,
+               threaded=true, device=nothing, precision=nothing)
 
-Everything needed to track a [`Bunch`](@ref) with [`propagate`](@ref).
+Everything needed to track a [`Bunch`](@ref) with [`propagate`](@ref): the external fields and
+the steps, and the forces of the bunch on itself, a [`SpaceCharge`](@ref), any number of
+[`Wakefield`](@ref)s and [`CSR`](@ref).
 
 `device` is where to track: `nothing` for the processor, `MetalBackend()` after `using Metal`
 for an Apple GPU, or `CUDABackend()` after `using CUDA` for an NVIDIA GPU; any other backend
@@ -58,17 +63,25 @@ struct Simulation{L<:Beamline,D}
     plan::StepPlan
     spacecharge::Union{Nothing,SpaceCharge}
     cathode::Union{Nothing,Cathode}
+    wakes::Vector{Wakefield}
+    csr::Union{Nothing,CSR}
     threaded::Bool
     device::D                       # nothing or a Device
 end
-function Simulation(line::Beamline, plan::StepPlan; spacecharge=nothing, cathode=nothing, threaded::Bool=true,
-                    device=nothing, precision=nothing)
+function Simulation(line::Beamline, plan::StepPlan; spacecharge=nothing, cathode=nothing, wakes=Wakefield[], csr=nothing,
+                    threaded::Bool=true, device=nothing, precision=nothing)
     spacecharge !== nothing && spacecharge.align && cathode !== nothing && cathode.image &&
         throw(ArgumentError("a cathode image needs align = false: the image plane is z = 0"))
-    return Simulation(line, plan, spacecharge, cathode, threaded, _device(device, precision))
+    csr === nothing || plan.path !== nothing || throw(ArgumentError(
+        "CSR needs the path of the reference particle: make the plan with plan_steps"))
+    return Simulation(line, plan, spacecharge, cathode, collect(Wakefield, wakes), csr, threaded, _device(device, precision))
 end
-with_line(sim::Simulation, line::Beamline) =
-    Simulation(line, sim.plan, sim.spacecharge, sim.cathode, sim.threaded, sim.device)
+# The same simulation but for what is given.
+_change(sim::Simulation; line=sim.line, plan=sim.plan, threaded=sim.threaded, device=sim.device) =
+    Simulation(line, plan, sim.spacecharge, sim.cathode, sim.wakes, sim.csr, threaded, device)
+with_line(sim::Simulation, line::Beamline) = _change(sim; line)
+# Forces that depend on the line density.
+_line_effects(sim::Simulation) = sim.csr === nothing ? sim.wakes : Any[sim.wakes; sim.csr]
 
 # A backend of KernelAbstractions.jl and the precision to use on it. TimePadGPUExt, which is
 # loaded with that package, makes and uses it.
@@ -88,24 +101,27 @@ _device(device, precision) = throw(ArgumentError(
 `sim`, a [`Simulation`](@ref) or a [`Pipeline`](@ref), to be tracked on another `device`;
 `nothing` is the processor.
 """
-with_device(sim::Simulation, device; precision=nothing) =
-    Simulation(sim.line, sim.plan, sim.spacecharge, sim.cathode, sim.threaded, _device(device, precision))
+with_device(sim::Simulation, device; precision=nothing) = _change(sim; device=_device(device, precision))
 with_knobs(sim::Simulation, knobs, values) = with_line(sim, with_knobs(sim.line, knobs, values))
 Base.show(io::IO, s::Simulation) = print(io, "Simulation(", s.line, ", ", s.plan,
+    isempty(s.wakes) ? "" : ", $(length(s.wakes)) wakefields", s.csr === nothing ? "" : ", CSR",
     s.device === nothing ? "" : ", $(nameof(typeof(s.device.backend))) in $(s.device.precision)", ")")
 
 const CHUNK = 512       # particles per task
 
-struct Workspace{W<:Union{Nothing,SpaceChargeWork}}
+struct Workspace{W<:Union{Nothing,SpaceChargeWork},L<:Union{Nothing,LineWork}}
     status::Vector{Int32}
     part::Vector{Float64}               # part of the step in which a particle is free
     fields::Vector{Matrix{Float64}}     # external + self field, one N×6 block per chunk
     sc::W
+    lines::L
 end
 function Workspace(sim::Simulation, n::Int)
     threads = sim.threaded ? min(4, Threads.nthreads()) : 1
     sc = sim.spacecharge === nothing ? nothing : SpaceChargeWork(sim.spacecharge; threads)
-    return Workspace(zeros(Int32, n), ones(n), [zeros(CHUNK, 6) for _ in 1:cld(n, CHUNK)], sc)
+    effects = _line_effects(sim)
+    return Workspace(zeros(Int32, n), ones(n), [zeros(CHUNK, 6) for _ in 1:cld(n, CHUNK)], sc,
+                     isempty(effects) ? nothing : LineWork(effects))
 end
 _chunk(n::Int, i::Int) = ((i - 1) * CHUNK + 1):min(i * CHUNK, n)
 
@@ -118,13 +134,16 @@ _chunk(n::Int, i::Int) = ((i - 1) * CHUNK + 1):min(i * CHUNK, n)
 
 # First half drift. Particles behind the cathode approach it with the velocity `beta`.
 function first_drift!(X, part, status, range, half, beta)
+    # Not zero without a cathode: a compiler may evaluate the division for every particle, and
+    # its adjoint would be 0·∞.
+    whole = beta > 0 ? 2 * beta * half : one(half)
     @inbounds for i in range
         if status[i] == WAITING
             X[i, 5] += beta * half
         elseif status[i] > 0
             z, f = X[i, 5], one(half)
             if beta > 0 && z <= 0
-                f = 1.0 + _short(z) / (2 * beta * half)
+                f = 1.0 + _short(z) / whole
                 z = zero(z)
             end
             part[i] = f
@@ -226,27 +245,32 @@ end
 struct StepInfo
     t::Float64          # at the start of the step
     dt::Float64
+    step::Int           # number of the step
     selffield::Bool
     image::Bool
+    lines::Bool         # wakefields and CSR
     coulomb::Float64    # signed macroparticle charge / 4πε0 [V·m]
     h::Float64          # (q/mc)·dt/2
     beta::Float64       # emission velocity, 0 without a cathode
 end
 
-function begin_step!(w::Workspace, sim::Simulation, X, alive, charge, species::Species, t, dt)
+function begin_step!(w::Workspace, sim::Simulation, X, alive, charge, species::Species, t, step)
+    dt = sim.plan.dts[step]
     cat = sim.cathode
     nbins = sim.spacecharge === nothing ? 1 : sim.spacecharge.bins
     beta = cat === nothing ? 0.0 : cat.beta
     flying, z = assign_bins!(w.status, X, alive, cat === nothing ? -Inf : -beta * C_LIGHT * dt, nbins)
-    return _step_info(sim, size(X, 1), flying, z, charge, species, t, dt)
+    return _step_info(sim, size(X, 1), flying, z, charge, species, t, step)
 end
 # For `flying` of `n` particles beyond the cathode, at the mean position `z`.
-function _step_info(sim::Simulation, n, flying, z, charge, species::Species, t, dt)
+function _step_info(sim::Simulation, n, flying, z, charge, species::Species, t, step)
     cat = sim.cathode
-    selffield = sim.spacecharge !== nothing && charge > 0 && flying >= 8
+    dt = sim.plan.dts[step]
+    enough = charge > 0 && flying >= 8
+    selffield = sim.spacecharge !== nothing && enough
     image = selffield && cat !== nothing && cat.image && z < cat.zimage
     coulomb = sign(species.charge) * charge / n / (4pi * EPS0)
-    return StepInfo(t, dt, selffield, image, coulomb, species.charge * C_LIGHT / species.mass * dt / 2,
+    return StepInfo(t, dt, step, selffield, image, enough && !(isempty(sim.wakes) && sim.csr === nothing), coulomb, species.charge * C_LIGHT / species.mass * dt / 2,
                     cat === nothing ? 0.0 : cat.beta)
 end
 
@@ -258,18 +282,28 @@ function step!(X, w::Workspace, sim::Simulation, s::StepInfo)
     if s.selffield
         selffield!(w.sc, X, w.part, w.status, s.coulomb, s.image, sim.threaded)
     end
+    if s.lines
+        linefields!(w.lines, _line_effects(sim), sim.plan, s.step, X, w.part, w.status, s.coulomb, sim.threaded)
+    end
     eb, g, sc = s.selffield ? (w.sc.eb, w.sc.g, w.sc.sc) : (nothing, nothing, nothing)
+    lf, lg, frames = s.lines ? (w.lines.field, w.lines.g, w.lines.frames) : (nothing, nothing, nothing)
     _pfor(chunks, sim.threaded) do c
-        finish_step!(X, w.part, w.fields[c], w.status, sim.line.groups, eb, g, sc, s.t + s.dt / 2, s.h, half, s.beta, _chunk(n, c))
+        finish_step!(X, w.part, w.fields[c], w.status, sim.line.groups, eb, g, sc, lf, lg, frames, s.t + s.dt / 2, s.h, half, s.beta,
+                     _chunk(n, c))
     end
     return nothing
 end
 
 # Kick and second half drift for the particles in `range`. This is the part of a step that
 # treats particles independently; TimePadEnzymeExt differentiates it.
-function finish_step!(X, part, F, status, groups, eb, g, sc, t, h, half, beta, range)
+function finish_step!(X, part, F, status, groups, eb, g, sc, lf, lg, frames, t, h, half, beta, range)
     fill!(F, 0.0)
     sc === nothing || gather!(F, X, status, eb, g, sc, range)
+    if frames !== nothing
+        for k in eachindex(frames)
+            line_gather!(F, X, status, lf, lg, k, frames[k], range)
+        end
+    end
     external!(F, X, status, groups, t, range)
     kick!(X, F, part, status, range, h)
     last_drift!(X, part, status, range, half, beta)
@@ -338,7 +372,7 @@ function _propagate!(b::Bunch, sim::Simulation, workspace::Workspace, every, scr
     before = isempty(screens) ? b.X : similar(b.X)
     for (n, dt) in enumerate(sim.plan.dts)
         isempty(screens) || copyto!(before, b.X)
-        info = begin_step!(workspace, sim, b.X, b.alive, b.charge, b.species, b.t, dt)
+        info = begin_step!(workspace, sim, b.X, b.alive, b.charge, b.species, b.t, n)
         step!(b.X, workspace, sim, info)
         find_losses!(b.alive, b.X, workspace.status, sim)
         foreach(screen -> record!(screen, before, b.X, b.alive, b.t, dt), screens)
@@ -392,6 +426,7 @@ function plan_steps(line::Beamline, b::Bunch; zstop::Real, dz::Real=2e-3, dtmax:
     t = b.t
     dts = Float64[]
     zref = [z]
+    path = ReferencePath([SVector(x, y, z)], [SVector(ux, uy, uz)])
     while z < zstop
         length(dts) < maxsteps || error("no end of the step plan after $maxsteps steps (z = $z m)")
         gamma = sqrt(1 + ux^2 + uy^2 + uz^2)
@@ -417,11 +452,13 @@ function plan_steps(line::Beamline, b::Bunch; zstop::Real, dz::Real=2e-3, dtmax:
         t += dt
         push!(dts, dt)
         push!(zref, z)
+        push!(path.r, SVector(x, y, z))
+        push!(path.u, SVector(ux, uy, uz))
         uz > 0 || error("the reference particle turns back at z = $z m, t = $t s; check signs and RF phases")
         last && break
     end
     isempty(dts) && throw(ArgumentError("the bunch is already at zstop"))
-    return StepPlan(b.t, dts, zref)
+    return StepPlan(b.t, dts, zref, path)
 end
 _frequency(el::FieldElement) = hasfield(typeof(el), :freq) ? el.freq : 0.0
 _frequency(el::Placed) = _frequency(el.element)
@@ -441,8 +478,8 @@ function cut(sim::Simulation, zs::Real...)
     t0 = p.t0
     return map(1:length(edges)-1) do i
         dts = p.dts[edges[i]:edges[i+1]-1]
-        piece = StepPlan(t0, dts, p.zref[edges[i]:edges[i+1]])
+        piece = StepPlan(t0, dts, p.zref[edges[i]:edges[i+1]], p.path, p.offset + edges[i] - 1)
         t0 = tstop(piece)       # summed exactly as in propagate!
-        return Simulation(sim.line, piece, sim.spacecharge, sim.cathode, sim.threaded, sim.device)
+        return _change(sim; plan=piece)
     end
 end

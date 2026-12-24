@@ -53,7 +53,7 @@ function section_data(section::Simulation, bunches::AbstractVector{Bunch}; knobs
     all(b -> b.species == species, bunches) || throw(ArgumentError("all bunches must be of one species"))
     outputs = Vector{Matrix{Float64}}(undef, n)
     keep = Vector{Vector{Bool}}(undef, n)
-    serial = Simulation(section.line, section.plan, section.spacecharge, section.cathode, false, section.device)
+    serial = _change(section; threaded=false)
     function track(i; kw...)
         b, _ = propagate(bunches[i], with_knobs(serial, knobs, @view settings[:, i]); kw...)
         outputs[i] = b.X
@@ -227,6 +227,8 @@ end
 function fingerprint(sim::Simulation, knobs, zspan)
     h = hash((sim.plan.t0, sim.plan.dts, sim.spacecharge, sim.line.aperture))
     h = sim.cathode === nothing ? h : hash((sim.cathode.beta, sim.cathode.image, sim.cathode.zimage), h)
+    h = foldl((h, w) -> _hash_effect(w, h), sim.wakes; init=h)
+    sim.csr === nothing || (h = hash((sim.csr.cells, sim.plan.path.r, sim.plan.path.u, sim.plan.offset), h))
     for name in sort(sim.line.names)
         el = sim.line[name]
         lo, hi = zrange(el)

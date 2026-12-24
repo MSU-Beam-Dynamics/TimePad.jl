@@ -158,6 +158,29 @@ end
     end
 end
 
+@testset "wakefields and CSR" begin
+    b = gaussian_bunch(Xoshiro(10), 3000; charge=200e-12, ek=2e6, sigma_x=5e-4, sigma_z=8e-4, emit_x=1e-6)
+    b.X[:, 1] .+= 1e-3
+    b.alive[11] = false
+    line = Beamline(:bend => SectorField(; by=2e-2, zedge=0.3, length=0.15, angle=0.4, fringe=0.01))
+    functions = structure_wake(; iris=2e-3, gap=2e-3, period=4e-3)
+    wakes = [Wakefield(functions...; zedge=0.05, length=0.15), Wakefield(functions...; zedge=0.0, length=0.2, cells=32, origin=(5e-4, 0.0, 0.1), yaw=0.02)]
+    plan = plan_steps(line, b; zstop=0.6, dz=5e-3)
+    for (spacecharge, wakes, csr) in ((nothing, wakes, nothing), (nothing, Wakefield[], CSR(cells=48)), (SpaceCharge(; grid=(16, 16, 16)), wakes, CSR()))
+        sim = Simulation(line, plan; spacecharge, wakes, csr)
+        ref, _ = propagate(b, sim)
+        free, _ = propagate(b, Simulation(line, plan; spacecharge))
+        @test maximum(abs.(ref.X[:, 6] .- free.X[:, 6])) > 1e-4
+        for T in PRECISIONS
+            o, _ = propagate(b, on(sim, T))
+            @test deviation(ref, o) < tolerance(T)
+            # The change by the wakes itself, not only the bunch.
+            @test maximum(abs.((o.X .- ref.X)[ref.alive, 6])) < 1e-2 * maximum(abs.((ref.X .- free.X)[ref.alive, 6]))
+            @test propagate(b, on(sim, T))[1].X == o.X
+        end
+    end
+end
+
 @testset "same bits in every run" begin
     b = gaussian_bunch(Xoshiro(6), 20_000; charge=100e-12, ek=1e6, sigma_x=5e-4, sigma_z=5e-4, emit_x=1e-6)
     line = every_element()

@@ -41,19 +41,54 @@ const DEPOSIT_BLOCKS = 8    # fixed, so results do not depend on the thread coun
 # the mean momentum (7:9), then the mean γβ of each bin, NaN if it is empty.
 const NGEOM = 9
 
-struct ConvolutionPlan{F,B}
+# Real transforms of three dimensions. FFTW transforms the first two; the last one goes through
+# buffers, because its stride is a multiple of a power of two, which makes the lines evict each
+# other from the cache. The plans are estimated: a measured plan depends on the timing and on the
+# number of threads, and with it the last bits of the field.
+struct ConvolutionPlan{F,B,L,M}
     forward::F
     backward::B
+    last_forward::L
+    last_backward::M
+    buffers::Vector{Matrix{ComplexF64}}     # one for each thread
     ahat::Array{ComplexF64,3}
     bhat::Array{ComplexF64,3}
 end
 function ConvolutionPlan(n::NTuple{3,Int}, threads::Int)
     a = zeros(n)
     ahat = zeros(ComplexF64, n[1] ÷ 2 + 1, n[2], n[3])
-    # Planning overwrites its arrays; they are only scratch here.
-    forward = plan_rfft(a; flags=FFTW.MEASURE, num_threads=threads)
-    backward = plan_brfft(ahat, n[1]; flags=FFTW.MEASURE, num_threads=threads)
-    return ConvolutionPlan(forward, backward, ahat, similar(ahat))
+    buffers = [zeros(ComplexF64, n[3], size(ahat, 1)) for _ in 1:threads]
+    flags = FFTW.ESTIMATE
+    return ConvolutionPlan(plan_rfft(a, (1, 2); flags, num_threads=threads), plan_brfft(ahat, n[1], (1, 2); flags, num_threads=threads),
+        plan_fft!(buffers[1], 1; flags, num_threads=1), plan_bfft!(buffers[1], 1; flags, num_threads=1), buffers, ahat, similar(ahat))
+end
+
+function _transform!(out::Array{ComplexF64,3}, a::Array{Float64,3}, p::ConvolutionPlan)
+    mul!(out, p.forward, a)
+    _transform_last!(out, p.last_forward, p.buffers)
+    return out
+end
+# Not normalised. `a` is overwritten.
+function _inverse!(out::Array{Float64,3}, a::Array{ComplexF64,3}, p::ConvolutionPlan)
+    _transform_last!(a, p.last_backward, p.buffers)
+    mul!(out, p.backward, a)
+    return out
+end
+function _transform_last!(a, plan, buffers)
+    nx, ny, nz = size(a)
+    _pfor(length(buffers), length(buffers) > 1) do t
+        w = buffers[t]
+        @inbounds for j in _block(ny, length(buffers), t)
+            for first in 1:8:nz, i in 1:nx, k in first:min(first + 7, nz)
+                w[k, i] = a[i, j, k]
+            end
+            plan * w
+            for first in 1:8:nx, k in 1:nz, i in first:min(first + 7, nx)
+                a[i, j, k] = w[k, i]
+            end
+        end
+    end
+    return nothing
 end
 
 """
@@ -63,10 +98,10 @@ Circular convolution of two real arrays. TimePadEnzymeExt has a hand-written adj
 for this one operation; everything around it is plain Julia.
 """
 function convolve!(out::Array{Float64,3}, a::Array{Float64,3}, b::Array{Float64,3}, p::ConvolutionPlan)
-    mul!(p.ahat, p.forward, a)
-    mul!(p.bhat, p.forward, b)
+    _transform!(p.ahat, a, p)
+    _transform!(p.bhat, b, p)
     p.ahat .*= p.bhat .* (1 / length(out))
-    mul!(out, p.backward, p.ahat)
+    _inverse!(out, p.ahat, p)
     return nothing
 end
 
@@ -228,6 +263,7 @@ end
 
 # On a device many particles add to a node at the same time, see TimePadGPUExt.
 Base.@propagate_inbounds _deposit!(rho, q, i, j, k) = (rho[i, j, k] += q; nothing)
+Base.@propagate_inbounds _deposit!(rho, q, i, j) = (rho[i, j] += q; nothing)
 
 function deposit!(rho, X, part, bin, b, g, sc::SpaceCharge, range)
     n = sc.shape + 1

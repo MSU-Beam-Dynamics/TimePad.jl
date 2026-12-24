@@ -21,7 +21,9 @@ uses [semantic versioning](https://semver.org/).
   `read_gdf` and `read_t7`.
 - `SectorField`, a sector magnet with pole-face angles.
 - Tracking on Apple and NVIDIA GPUs: `with_device`, and `device` and `precision` of `Simulation`
-  (with Metal or CUDA). CUDA has not been run on a GPU yet.
+  (with Metal or CUDA).
+- `Wakefield`, with `structure_wake`, `resistive_wall_wake` and `WakeTable`, and `CSR`, coherent
+  synchrotron radiation with transients at any energy: `wakes` and `csr` of `Simulation`.
 
 ### Changed
 
@@ -30,6 +32,9 @@ uses [semantic versioning](https://semver.org/).
 
 ### Fixed
 
+- On x86 processors (Linux, Windows, older Macs) all gradients were `NaN` for bunches that do not start at a cathode.
+- Results with space charge could differ in the last bits between numbers of threads and between
+  runs, because FFTW chose its plans by timing them.
 - A bunch, or an energy bin, exactly at rest had no space charge.
 - `plan_steps` limits a step also by the field in its middle. A map that began a rounding error
   ahead of the particle was entered with one long step, which gave a wrong energy and no error.

@@ -13,10 +13,11 @@ waits for the device once per step.
 module TimePadGPUExt
 
 using TimePad
-using TimePad: Device, StepInfo, Single, Twofold, AxisMap, FieldTable, SVector, StaticArray, FFTW, LinearAlgebra,
+using TimePad: Device, StepInfo, Single, Twofold, AxisMap, FieldTable, SVector, SMatrix, StaticArray, FFTW, LinearAlgebra,
                C_LIGHT, NGEOM, LOST, WAITING, _short, _rebuild, _fields, _check_start, _step_info, _set_box!, _bin_gamma,
                _to_axis, _antiderivative, _cell_difference, _potential_difference,
-               first_drift!, last_drift!, deposit!, gather!, kick!, find_losses!, emfield, phasor, zrange
+               LineFrame, LINE_PAD, _along, _across, _line_effects, line_frame, line_kernel!, line_deposit!, line_field!, line_gather!,
+               _set_line!, _line_ends, first_drift!, last_drift!, deposit!, gather!, kick!, find_losses!, emfield, phasor, zrange
 using KernelAbstractions
 using KernelAbstractions: Adapt, @atomic
 const KA = KernelAbstractions
@@ -102,6 +103,15 @@ _nobody(::Type{BinCensus{S,P,N}}) where {S,P,N} = BinCensus{S,P,N}(ntuple(_ -> P
     zero(SVector{N,S}), zero(SVector{N,S}))
 @inline _merge(a::C, b::C) where {C<:BinCensus} = C(map(min, a.lo, b.lo), map(max, a.hi, b.hi), a.q + b.q, a.qu + b.qu)
 
+# The ends of the bunch along an axis, and its extent across.
+struct LineCensus{S,P}
+    lo::P
+    hi::P
+    across::S
+end
+_nobody(::Type{LineCensus{S,P}}) where {S,P} = LineCensus{S,P}(P(Inf), P(-Inf), zero(S))
+@inline _merge(a::C, b::C) where {C<:LineCensus} = C(min(a.lo, b.lo), max(a.hi, b.hi), max(a.across, b.across))
+
 # Partial results, one per workgroup, on the device and on the processor. Workgroups are
 # fixed, so the sums do not depend on how the device schedules them.
 const GROUP = 128
@@ -170,7 +180,25 @@ function _plan(plan, a, n...)
     return plan(a, n..., (1, 2, 3))
 end
 
-struct DeviceWorkspace{T,B,X,A,I,V,F,C,G}
+# Wakefields and CSR. The device counts and applies the field; the processor finds it.
+struct DeviceLines{G,C,E}
+    work::TimePad.LineWork
+    census::G
+    counts::C                       # charge, and dipole moments in units of the extent across
+    host::Array{Int32,2}
+    scale::Float64
+    field::E
+end
+function DeviceLines(backend, ::Type{T}, effects, n::Int) where {T}
+    S, P = _scalar(T), _coordinate(T)
+    cells = maximum(e -> e.cells, effects)
+    # As for the grid, but with a sign, and in 32 bits everywhere: far below the noise of the particles.
+    scale = 2.0^(30 - ceil(Int, log2(max(n, 2))))
+    return DeviceLines(TimePad.LineWork(effects), Tallies(backend, LineCensus{S,P}, n), KA.allocate(backend, Int32, (3, cells)),
+                       zeros(Int32, 3, cells), scale, KA.allocate(backend, S, (3, cells, 1)))
+end
+
+struct DeviceWorkspace{T,B,X,A,I,V,F,C,G,L}
     precision::Type{T}
     backend::B
     X::X
@@ -181,17 +209,19 @@ struct DeviceWorkspace{T,B,X,A,I,V,F,C,G}
     fields::F
     census::C
     grid::G
+    lines::L
     tables::IdDict{Any,Any}
 end
 function TimePad._workspace(sim::Simulation{<:Beamline,<:Device}, n::Int)
     backend, T = sim.device.backend, sim.device.precision
-    return DeviceWorkspace(backend, T, sim.spacecharge, n)
+    return DeviceWorkspace(backend, T, sim.spacecharge, _line_effects(sim), n)
 end
-function DeviceWorkspace(backend, ::Type{T}, sc, n::Int) where {T}
+function DeviceWorkspace(backend, ::Type{T}, sc, effects, n::Int) where {T}
     S, P = _scalar(T), _coordinate(T)
     new(E, dims...) = KA.allocate(backend, E, dims)
     return DeviceWorkspace(T, backend, new(P, n, 6), new(P, n, 6), new(Bool, n), new(Int32, n), new(S, n), new(S, n, 6),
-        Tallies(backend, Census{S,P}, n), sc === nothing ? nothing : GridWork(backend, T, sc, n), IdDict{Any,Any}())
+        Tallies(backend, Census{S,P}, n), sc === nothing ? nothing : GridWork(backend, T, sc, n),
+        isempty(effects) ? nothing : DeviceLines(backend, T, effects, n), IdDict{Any,Any}())
 end
 
 # ── particle kernels ─────────────────────────────────────────────────────────
@@ -269,6 +299,46 @@ end
 @kernel inbounds = true function gather_kernel!(F, @Const(X), @Const(status), @Const(eb), g, sc)
     i = @index(Global, Linear)
     gather!(view(F, i:i, :), X, status, eb, g, sc, i:i)
+end
+
+# The bunch along an axis, for wakefields and CSR.
+@kernel inbounds = true function line_census_kernel!(census, @Const(X), @Const(status), frame, nobody::C) where {C}
+    i = @index(Global, Linear)
+    l = @index(Local, Linear)
+    g = @index(Group, Linear)
+    mine = @localmem C (GROUP,)
+    mine[l] = _on_line(X, status, i, frame, nobody)
+    @synchronize
+    l <= LANES && _merge_lane!(mine, l, _members(g, length(status)))
+    @synchronize
+    l == 1 && (census[g] = _merge_lanes(mine, _members(g, length(status))))
+end
+Base.@propagate_inbounds function _on_line(X, status, i, frame, nobody::LineCensus{S,P}) where {S,P}
+    status[i] > 0 || return nobody
+    s = _along(X, i, frame)
+    a, b = _across(X, i, frame)
+    return LineCensus{S,P}(s, s, max(abs(a), abs(b)))
+end
+
+# Rounded to the nearest integer. `across` is one over the largest distance across.
+struct LineCounter{A,S}
+    counts::A
+    scale::S
+    across::S
+end
+Adapt.@adapt_structure LineCounter
+Base.@propagate_inbounds function TimePad._deposit!(rho::LineCounter, q, c, j)
+    v = (c == 1 ? q : q * rho.across) * rho.scale
+    @atomic :monotonic rho.counts[c, j] += unsafe_trunc(Int32, v < 0 ? v - 0.5 : v + 0.5)
+    return nothing
+end
+@kernel inbounds = true function line_deposit_kernel!(rho, @Const(X), @Const(part), @Const(status), g, frame)
+    i = @index(Global, Linear)
+    line_deposit!(rho, X, part, status, g, 1, frame, i:i)
+end
+@kernel inbounds = true function line_gather_kernel!(F, @Const(X), @Const(status), @Const(field), g, frame)
+    i = @index(Global, Linear)
+    line_gather!(view(F, i:i, :), X, status, field, g, 1, frame, i:i)
 end
 
 @kernel inbounds = true function external_kernel!(F, @Const(X), @Const(status), el, lo, hi, c, s)
@@ -450,7 +520,37 @@ function _selffield!(d::GridWork, w::DeviceWorkspace{T}, s::StepInfo) where {T}
     return nothing
 end
 
-function _step!(w::DeviceWorkspace{T}, elements, sim::Simulation, b::Bunch, dt) where {T}
+# Wakefields and CSR, one after another, as linefields!. The first column of the arrays of the
+# processor is enough.
+function _linefields!(d::DeviceLines, w::DeviceWorkspace{T}, sim::Simulation, s::StepInfo) where {T}
+    S, P, backend, n = _scalar(T), _coordinate(T), w.backend, length(w.part)
+    g, rho, field = d.work.g, d.work.rho, d.work.field
+    for effect in _line_effects(sim)
+        f = line_frame(effect, sim.plan, s.step)
+        frame = LineFrame{P}(f)
+        line_census_kernel!(backend, GROUP)(d.census.device, w.X, w.status, frame, _nobody(eltype(d.census.host)); ndrange=n)
+        census = _collect!(d.census, backend)
+        _set_line!(g, 1, minimum(c -> Float64(c.lo), census), maximum(c -> Float64(c.hi), census), f.cells)
+        kernel = line_kernel!(d.work.cache, effect, f, sim.plan, s.step, _line_ends(g, 1, f.cells)...)
+        kernel === nothing && continue
+        gd = SMatrix{2,1,P}(P(g[1, 1]), P(g[2, 1]))
+        across = max(maximum(c -> Float64(c.across), census), 1e-30)
+        fill_kernel!(backend)(d.counts, Int32(0); ndrange=length(d.counts))
+        line_deposit_kernel!(backend)(LineCounter(d.counts, S(d.scale), S(1 / across)), w.X, w.part, w.status, gd, frame; ndrange=n)
+        KA.synchronize(backend)
+        copyto!(d.host, d.counts)
+        for j in axes(d.host, 2), c in 1:3
+            rho[c, j, 1] = d.host[c, j] / d.scale * (c == 1 ? 1.0 : across)
+        end
+        line_field!(field, rho, g, 1, f.cells, kernel.lag, kernel.longitudinal, kernel.transverse, s.coulomb)
+        copyto!(d.field, S.(@view field[:, :, 1:1]))
+        line_gather_kernel!(backend)(w.fields, w.X, w.status, d.field, gd, frame; ndrange=n)
+    end
+    return nothing
+end
+
+function _step!(w::DeviceWorkspace{T}, elements, sim::Simulation, b::Bunch, step) where {T}
+    dt = sim.plan.dts[step]
     S, P, backend, n = _scalar(T), _coordinate(T), w.backend, length(w.part)
     beta = sim.cathode === nothing ? 0.0 : sim.cathode.beta
     half = C_LIGHT * dt / 2
@@ -462,13 +562,14 @@ function _step!(w::DeviceWorkspace{T}, elements, sim::Simulation, b::Bunch, dt) 
     flying = sum(c -> Int(c.flying), census)
     lo = ntuple(j -> minimum(c -> Float64(c.lo[j]), census), 3)
     hi = ntuple(j -> maximum(c -> Float64(c.hi[j]), census), 3)
-    s = _step_info(sim, n, flying, sum(c -> Float64(c.z), census) / max(flying, 1), b.charge, b.species, b.t, dt)
+    s = _step_info(sim, n, flying, sum(c -> Float64(c.z), census) / max(flying, 1), b.charge, b.species, b.t, step)
     if s.selffield
         _geometry!(w.grid, w, census, lo, hi)
         _selffield!(w.grid, w, s)
     else
         fill_kernel!(backend)(w.fields, zero(S); ndrange=length(w.fields))
     end
+    s.lines && _linefields!(w.lines, w, sim, s)
     margin = 1e-6 * (abs(lo[3]) + abs(hi[3]))
     for el in elements
         z1, z2 = zrange(el.host)
@@ -512,7 +613,7 @@ function TimePad._propagate!(b::Bunch, sim::Simulation, w::DeviceWorkspace{T}, e
     times = Float64[]
     for (i, dt) in enumerate(sim.plan.dts)
         isempty(records) || copy_kernel!(backend)(w.before, w.X; ndrange=length(w.X))
-        _step!(w, elements, sim, b, dt)
+        _step!(w, elements, sim, b, i)
         for r in records
             record_kernel!(backend)(r.data, r.step, w.before, w.X, w.alive, P(r.screen.z), Int32(i); ndrange=n)
         end

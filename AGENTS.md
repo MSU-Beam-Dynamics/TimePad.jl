@@ -15,7 +15,8 @@ Lattice optics and tracking in `s` belong to TrackPad.
 1. `bunch.jl`: species, `Bunch`, sources, moments, planes.
 2. `axismap.jl`, `elements.jl`, `mapfiles.jl`: field profiles and elements, `Beamline`, knobs,
    GDF and T7 files.
-3. `spacecharge.jl`: geometry, deposit, Green functions, gather.
+3. `spacecharge.jl`: geometry, deposit, Green functions, gather. `wakefields.jl`: the same steps on
+   the line density, for wakefields and CSR.
 4. `simulation.jl`: step kernels, `propagate!`, `plan_steps`, `cut`.
 5. `taylormap.jl`, `linearmap.jl`: maps.
 6. `impactt.jl`: deck reader.
@@ -30,13 +31,19 @@ KernelAbstractions.jl. None may become a hard dependency.
 - Do not export a name that TrackPad exports. `test/verify_trackpad.jl` loads both.
 - Results are the same to the bit for any number of threads. Sums over particles run over a
   fixed number of blocks (`DEPOSIT_BLOCKS`), never over `nthreads()`.
+- FFTW plans are made with `ESTIMATE`. `MEASURE` picks by timing, which changes the last bits.
 - Every kernel has an adjoint in the extension that calls it with the same arguments. Changing
   the signature of a kernel, or adding one to `step!`, means changing `step_adjoint!` or
-  `selffield_adjoint!` and running `verify_gradients.jl`.
+  `selffield_adjoint!` or `linefields_adjoint!` and running `verify_gradients.jl`.
+- A kernel may not divide by zero in a branch that is not taken: x86 evaluates both when it
+  vectorises, and the adjoint is `NaN`. Test gradients on x86 as well as on arm.
+- The nodes of a `LineKernel` are constants to the adjoint. They may depend on the step and on
+  `_power_of_two` of the bunch length, not on particles or settings.
 - `TimePadGPUExt` calls the particle kernels (`first_drift!`, `deposit!`, `gather!`, `kick!`,
-  `last_drift!`, `find_losses!`, `emfield`) with a range of one particle. It has its own versions
-  of the loops over the grid and of `assign_bins!` and `geometry!`; change both together and run
-  `verify_device.jl`, and `test/gpu/runtests.jl` on a machine with a GPU.
+  `last_drift!`, `find_losses!`, `emfield`, `line_deposit!`, `line_gather!`) with a range of one
+  particle. It has its own versions of the loops over the grid and of `assign_bins!`, `geometry!`
+  and `line_geometry!`; change both together and run `verify_device.jl`, and
+  `test/gpu/runtests.jl` on a machine with a GPU.
 - In these kernels a type may not depend on a branch, and no `Float64` may be computed at run
   time: write `zero(x)` and not `0.0` for a result, and `_index(x, i)` and not `Float64(i)`.
   Literals in formulas are fine. Coordinates may be `Twofold`: take differences first, then
