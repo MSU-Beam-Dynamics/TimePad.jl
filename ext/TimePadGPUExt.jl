@@ -16,7 +16,7 @@ using TimePad
 using TimePad: Device, StepInfo, Single, Twofold, AxisMap, FieldTable, SVector, StaticArray, FFTW, LinearAlgebra,
                C_LIGHT, NGEOM, LOST, WAITING, _short, _rebuild, _fields, _check_start, _step_info, _set_box!, _bin_gamma,
                _to_axis, _antiderivative, _cell_difference, _potential_difference,
-               first_drift!, last_drift!, deposit!, gather!, kick!, find_losses!, emfield, phasor, zrange
+               first_drift!, last_drift!, deposit!, gather!, kick!, precess!, find_losses!, emfield, phasor, zrange
 using KernelAbstractions
 using KernelAbstractions: Adapt, @atomic
 const KA = KernelAbstractions
@@ -282,6 +282,11 @@ end
     end
 end
 
+@kernel inbounds = true function precess_kernel!(spin, @Const(X), @Const(F), @Const(part), @Const(status), h, anomaly)
+    i = @index(Global, Linear)
+    precess!(spin, X, view(F, i:i, :), part, status, i:i, h, anomaly)
+end
+
 @kernel inbounds = true function finish_kernel!(X, alive, @Const(F), @Const(part), @Const(status), h, half, beta, r2, cathode)
     i = @index(Global, Linear)
     kick!(X, view(F, i:i, :), part, status, i:i, h)
@@ -299,6 +304,17 @@ end
             data[i, j] = j == 5 ? eltype(data)(f) : before[i, j] + f * _short(X[i, j] - before[i, j])
         end
         step[i] = n
+    end
+end
+
+# The spins of the particles that record_kernel! has just recorded in step `n`.
+@kernel inbounds = true function record_spin_kernel!(data, @Const(step), @Const(before), @Const(X), @Const(spin_before), @Const(spin), z, n)
+    i = @index(Global, Linear)
+    if step[i] == n
+        f = _short(z - before[i, 5]) / _short(X[i, 5] - before[i, 5])
+        for j in 1:3
+            data[i, j] = spin_before[i, j] + f * _short(spin[i, j] - spin_before[i, j])
+        end
     end
 end
 
@@ -450,7 +466,7 @@ function _selffield!(d::GridWork, w::DeviceWorkspace{T}, s::StepInfo) where {T}
     return nothing
 end
 
-function _step!(w::DeviceWorkspace{T}, elements, sim::Simulation, b::Bunch, dt) where {T}
+function _step!(w::DeviceWorkspace{T}, spin, elements, sim::Simulation, b::Bunch, dt) where {T}
     S, P, backend, n = _scalar(T), _coordinate(T), w.backend, length(w.part)
     beta = sim.cathode === nothing ? 0.0 : sim.cathode.beta
     half = C_LIGHT * dt / 2
@@ -476,6 +492,7 @@ function _step!(w::DeviceWorkspace{T}, elements, sim::Simulation, b::Bunch, dt) 
         cs = phasor(el.host, s.t + dt / 2)
         external_kernel!(backend)(w.fields, w.X, w.status, el.element, S(z1), S(z2), S(cs[1]), S(cs[2]); ndrange=n)
     end
+    spin === nothing || precess_kernel!(backend)(spin, w.X, w.fields, w.part, w.status, S(s.h), S(s.anomaly); ndrange=n)
     finish_kernel!(backend)(w.X, w.alive, w.fields, w.part, w.status, S(s.h), S(half), S(beta), S(sim.line.aperture^2),
                             sim.cathode !== nothing; ndrange=n)
     return nothing
@@ -488,8 +505,9 @@ function _load!(to::Array, x, backend)
     KA.synchronize(backend)
     eltype(x) === eltype(to) ? copyto!(to, x) : map!(eltype(to), to, copyto!(Array{eltype(x)}(undef, size(x)), x))
 end
-function _load!(b::Bunch, w::DeviceWorkspace)
+function _load!(b::Bunch, w::DeviceWorkspace, spin)
     _load!(b.X, w.X, w.backend)
+    spin === nothing || _load!(b.spin, spin, w.backend)
     _load!(b.alive, w.alive, w.backend)
     any(b.alive) || error("all particles were lost by t = $(b.t) s")
     return b
@@ -503,24 +521,31 @@ function TimePad._propagate!(b::Bunch, sim::Simulation, w::DeviceWorkspace{T}, e
     every > 0 && push!(stats, beam_stats(b))
     _store!(w.X, b.X)
     _store!(w.alive, b.alive)
+    spins() = b.spin === nothing ? nothing : KA.allocate(backend, P, (n, 3))
+    spin, spin_before = spins(), isempty(screens) ? nothing : spins()
+    spin === nothing || _store!(spin, b.spin)
     records = map(screens) do screen
         data, step = KA.allocate(backend, P, (n, 6)), KA.allocate(backend, Int32, (n,))
         fill_kernel!(backend)(data, P(NaN); ndrange=length(data))
         fill_kernel!(backend)(step, Int32(0); ndrange=n)
-        return (; screen, data, step)
+        spin_data = spins()
+        spin_data === nothing || fill_kernel!(backend)(spin_data, P(NaN); ndrange=length(spin_data))
+        return (; screen, data, step, spin=spin_data)
     end
     times = Float64[]
     for (i, dt) in enumerate(sim.plan.dts)
         isempty(records) || copy_kernel!(backend)(w.before, w.X; ndrange=length(w.X))
-        _step!(w, elements, sim, b, dt)
+        spin_before === nothing || copy_kernel!(backend)(spin_before, spin; ndrange=length(spin))
+        _step!(w, spin, elements, sim, b, dt)
         for r in records
             record_kernel!(backend)(r.data, r.step, w.before, w.X, w.alive, P(r.screen.z), Int32(i); ndrange=n)
+            r.spin === nothing || record_spin_kernel!(backend)(r.spin, r.step, w.before, w.X, spin_before, spin, P(r.screen.z), Int32(i); ndrange=n)
         end
         push!(times, b.t)
         b.t += dt
-        every > 0 && i < length(sim.plan) && i % every == 0 && push!(stats, beam_stats(_load!(b, w)))
+        every > 0 && i < length(sim.plan) && i % every == 0 && push!(stats, beam_stats(_load!(b, w, spin)))
     end
-    _load!(b, w)
+    _load!(b, w, spin)
     every > 0 && push!(stats, beam_stats(b))
     for r in records
         data, step = _load!(zeros(n, 6), r.data, backend), _load!(zeros(Int32, n), r.step, backend)
@@ -528,6 +553,7 @@ function TimePad._propagate!(b::Bunch, sim::Simulation, w::DeviceWorkspace{T}, e
             step[i] > 0 && (data[i, 5] = times[step[i]] + data[i, 5] * sim.plan.dts[step[i]])
         end
         r.screen.data = data
+        r.screen.spin = r.spin === nothing ? nothing : _load!(zeros(n, 3), r.spin, backend)
     end
     return stats
 end

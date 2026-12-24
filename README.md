@@ -9,6 +9,7 @@ together.
 - **Tracking** by the method of IMPACT-T: drift–kick–drift with the Boris rotation, and
   quasi-static space charge from integrated Green functions, with energy bins and the
   image charge of a cathode.
+- **Spin** precession of every particle in all these fields.
 - **Gradients** of any function of the final bunch with respect to all settings, the bunch charge
   and every initial coordinate, in one pass (Enzyme).
 - **GPUs**: the same tracking on Apple GPUs (Metal) and NVIDIA GPUs (CUDA).
@@ -71,6 +72,32 @@ the step plan, the energy bin of each particle, and which particles are lost.
 The space-charge box follows the outermost particles, so the result has kinks where another
 particle becomes the outermost. A finite-difference check disagrees when its step crosses one;
 use a smaller step.
+
+## Spin
+
+```julia
+polarize!(bunch, (0, 0, 0.9))                           # 90% along z, for every particle
+final, history = propagate(bunch, sim; every=10)
+polarization(final)                                     # and history[k].spin_x, …
+
+g = value_and_gradient((X, alive, spin) -> polarization(spin, alive)[3], sim, bunch; knobs)
+```
+
+A bunch with spins carries an `N×3` matrix `bunch.spin`: the spin of each particle in its rest
+frame, along the axes of the laboratory. It turns by the equation of Thomas, Bargmann, Michel and
+Telegdi in the external fields and the self-field, second order in the step, and its length stays
+the same. Spins do not act on the orbit. All this works on a GPU as well, except the gradient,
+and a `Screen` records the spins.
+
+- Electrons, positrons, protons and antiprotons have their anomaly. Any other species needs it:
+  `Species(mass, charge, (g - 2) / 2)`.
+- Not included are the force of a field gradient on the magnetic moment, and depolarisation by
+  radiation or by collisions.
+- A surrogate refuses a bunch with spins. Taylor maps are maps of the orbit only.
+
+In the EIC preinjector (see below) a spin along z comes out of the 16° bend and the two Wien filters
+vertical, 89.8° from the direction of motion. Each filter turns it by 44.8°, as follows from
+the integrals of its field maps.
 
 ## On a GPU
 
@@ -241,7 +268,7 @@ the axis. TimePad has not been compared with results of GPT, or with measurement
 
 ## Not included
 
-Gradients on a GPU, spin, wakefields and CSR, collisions between particles, ionisation, and conducting
+Gradients on a GPU, wakefields and CSR, collisions between particles, ionisation, and conducting
 boundaries other than a flat cathode at `z = 0`. Space charge assumes that the velocities
 within a bunch, or within an energy bin, differ little from their mean.
 

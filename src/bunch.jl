@@ -8,17 +8,28 @@ const E_CHARGE = 1.602176634e-19
 const EPS0 = 8.8541878128e-12
 
 """
+    Species(mass, charge, anomaly)
     Species(mass, charge)
 
-Rest-mass energy `mass` in eV and signed `charge` in units of `e`.
+Rest-mass energy `mass` in eV, signed `charge` in units of `e`, and the `anomaly`
+`G = (g - 2)/2` of the magnetic moment, which only spin tracking needs. Without it, that of
+the electron or the proton is taken if mass and charge are theirs, for either sign of the
+charge, and otherwise `NaN`, with which spins cannot be tracked.
 [`ELECTRON`](@ref) and [`PROTON`](@ref) are predefined.
 """
 struct Species
     mass::Float64
     charge::Float64
+    anomaly::Float64
 end
-const ELECTRON = Species(0.51099895e6, -1.0)
-const PROTON = Species(938.27208816e6, 1.0)
+const ELECTRON = Species(0.51099895e6, -1.0, 1.15965218046e-3)
+const PROTON = Species(938.27208816e6, 1.0, 1.79284734463)
+function Species(mass::Real, charge::Real)
+    for s in (ELECTRON, PROTON)
+        abs(charge) == 1 && isapprox(mass, s.mass; rtol=1e-6) && return Species(mass, charge, s.anomaly)
+    end
+    return Species(mass, charge, NaN)
+end
 
 """
     Bunch(X; charge, species=ELECTRON, t=0.0)
@@ -32,6 +43,9 @@ only its magnitude is used, the sign comes from `species`.
 `alive[i]` turns `false` when particle `i` is lost, and its coordinates then stay
 where the loss happened. With a [`Cathode`](@ref), particles at `z <= 0` have not
 been emitted yet.
+
+`spin` is `nothing`, or an `N×3` matrix with the spin vector `(sx, sy, sz)` of every particle
+in its rest frame, along the axes of the laboratory. See [`polarize!`](@ref).
 """
 mutable struct Bunch
     X::Matrix{Float64}
@@ -39,7 +53,9 @@ mutable struct Bunch
     charge::Float64
     species::Species
     t::Float64
+    spin::Union{Nothing,Matrix{Float64}}
 end
+Bunch(X, alive, charge, species, t) = Bunch(X, alive, charge, species, t, nothing)
 
 function Bunch(X::AbstractMatrix; charge::Real, species::Species=ELECTRON, t::Real=0.0)
     size(X, 2) == 6 || throw(DimensionMismatch("coordinates must be N×6, got $(size(X))"))
@@ -47,10 +63,28 @@ function Bunch(X::AbstractMatrix; charge::Real, species::Species=ELECTRON, t::Re
     return Bunch(Matrix{Float64}(X), fill(true, size(X, 1)), abs(Float64(charge)), species, Float64(t))
 end
 
-Base.copy(b::Bunch) = Bunch(copy(b.X), copy(b.alive), b.charge, b.species, b.t)
+_copy(::Nothing) = nothing
+_copy(x) = copy(x)
+Base.copy(b::Bunch) = Bunch(copy(b.X), copy(b.alive), b.charge, b.species, b.t, _copy(b.spin))
 Base.length(b::Bunch) = size(b.X, 1)
 Base.show(io::IO, b::Bunch) = print(io, "Bunch(", count(b.alive), "/", length(b),
-    " particles, ", b.charge * 1e12, " pC, t = ", b.t, " s)")
+    " particles, ", b.charge * 1e12, " pC, t = ", b.t, b.spin === nothing ? " s)" : " s, with spin)")
+
+"""
+    polarize!(bunch, spin) -> bunch
+
+Track the spins of `bunch` from now on. `spin` is one vector for all particles, such as
+`(0, 0, 0.9)` for a polarisation of 90% along z, or an `N×3` matrix; `nothing` ends it. A
+macroparticle stands for many particles, so the length of its vector may be anything up to 1.
+"""
+function polarize!(b::Bunch, spin)
+    s = spin isa AbstractMatrix ? Matrix{Float64}(spin) : repeat(Float64[v for v in spin]', length(b))
+    size(s) == (length(b), 3) || throw(DimensionMismatch("spins must be one vector of 3 or $(length(b))×3, got $(size(s))"))
+    all(r -> sum(abs2, r) <= 1 + 1e-9, eachrow(s)) || throw(ArgumentError("spins must be finite and not longer than 1"))
+    b.spin = s
+    return b
+end
+polarize!(b::Bunch, ::Nothing) = (b.spin = nothing; b)
 
 "`γβ` of a particle of kinetic energy `ek` [eV]."
 gamma_beta(ek::Real, s::Species=ELECTRON) = sqrt((ek / s.mass) * (ek / s.mass + 2))
@@ -192,9 +226,31 @@ end
 mean_kinetic_energy(b::Bunch) = mean_kinetic_energy(b.X, b.alive, b.species.mass)
 
 """
+    polarization(bunch)
+    polarization(spin, alive)
+
+Mean spin vector of the live particles.
+"""
+function polarization(spin::AbstractMatrix, alive)
+    x, y, z = 0.0, 0.0, 0.0
+    n = 0
+    @inbounds for i in axes(spin, 1)
+        alive[i] || continue
+        x += spin[i, 1]
+        y += spin[i, 2]
+        z += spin[i, 3]
+        n += 1
+    end
+    return SVector(x / n, y / n, z / n)
+end
+polarization(b::Bunch) = b.spin === nothing ? throw(ArgumentError("the bunch has no spins: see polarize!")) :
+                         polarization(b.spin, b.alive)
+
+"""
     beam_stats(bunch) -> NamedTuple
 
-`t, n, z, ek, sigma_{x,y,z}, emit_{x,y,z}, sigma_ek` of the live particles.
+`t, n, z, ek, sigma_{x,y,z}, emit_{x,y,z}, sigma_ek` of the live particles, and the
+[`polarization`](@ref) `spin_{x,y,z}` of a bunch with spin.
 Not-yet-emitted particles are included, as in IMPACT-T's output.
 """
 function beam_stats(b::Bunch)
@@ -207,10 +263,13 @@ function beam_stats(b::Bunch)
         s += (b.species.mass * (sqrt(1 + X[i, 2]^2 + X[i, 4]^2 + X[i, 6]^2) - 1) - ek)^2
         n += 1
     end
-    return (; t=b.t, n, z=mean_coordinate(X, a, 5), ek,
+    stats = (; t=b.t, n, z=mean_coordinate(X, a, 5), ek,
             sigma_x=rms_size(X, a, 1), sigma_y=rms_size(X, a, 3), sigma_z=rms_size(X, a, 5),
             emit_x=rms_emittance(X, a, 1), emit_y=rms_emittance(X, a, 2), emit_z=rms_emittance(X, a, 3),
             sigma_ek=sqrt(s / n))
+    b.spin === nothing && return stats
+    p = polarization(b)
+    return (; stats..., spin_x=p[1], spin_y=p[2], spin_z=p[3])
 end
 
 # ── fixed-z coordinates ──────────────────────────────────────────────────────
@@ -222,7 +281,7 @@ Coordinates at the plane `z = zplane` in TrackPad's canonical convention
 `(x, px/P0, y, py/P0, -c(t - tref), (E - E0)/(P0 c))`, reached by a field-free
 drift of every particle. Use it to hand a bunch to a code with `s` as the
 independent variable, in a drift where space charge no longer matters.
-[`from_plane`](@ref) is the inverse.
+[`from_plane`](@ref) is the inverse. Spins do not change in a drift: take `bunch.spin`.
 """
 function to_plane(b::Bunch, zplane::Real; gamma0::Real, tref::Real)
     u0 = sqrt(gamma0^2 - 1)

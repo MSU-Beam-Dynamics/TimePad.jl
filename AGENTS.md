@@ -33,8 +33,8 @@ KernelAbstractions.jl. None may become a hard dependency.
 - Every kernel has an adjoint in the extension that calls it with the same arguments. Changing
   the signature of a kernel, or adding one to `step!`, means changing `step_adjoint!` or
   `selffield_adjoint!` and running `verify_gradients.jl`.
-- `TimePadGPUExt` calls the particle kernels (`first_drift!`, `deposit!`, `gather!`, `kick!`,
-  `last_drift!`, `find_losses!`, `emfield`) with a range of one particle. It has its own versions
+- `TimePadGPUExt` calls the particle kernels (`first_drift!`, `deposit!`, `gather!`, `precess!`,
+  `kick!`, `last_drift!`, `find_losses!`, `emfield`) with a range of one particle. It has its own versions
   of the loops over the grid and of `assign_bins!` and `geometry!`; change both together and run
   `verify_device.jl`, and `test/gpu/runtests.jl` on a machine with a GPU.
 - In these kernels a type may not depend on a branch, and no `Float64` may be computed at run
@@ -45,6 +45,8 @@ KernelAbstractions.jl. None may become a hard dependency.
   results are the same in every run. Do not add up floating-point numbers with atomics.
 - The extension has to run with KernelAbstractions 0.9, which TrackPad needs, and 0.10. So no
   `@groupreduce`, and each `@index` on a line of its own in a kernel with `@synchronize`.
+- `precess!` runs before `kick!`, on the same fields and the momentum before the kick. Spins never
+  act on the orbit: with and without them it has the same bits.
 - Decisions by branches (bins, losses, steps) are taken in `begin_step!` and `find_losses!`,
   outside the differentiated kernels, and are held fixed in the adjoint.
 - `emfield` must work for `Float64`, `Single` and PolySeries `CTPS`: no branches on coordinates except

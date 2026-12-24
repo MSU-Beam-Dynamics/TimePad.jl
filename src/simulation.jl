@@ -220,6 +220,38 @@ function kick!(X, F, part, status, range, h)
     return nothing
 end
 
+# Turn the spins in the fields of the kick that follows, by the equation of Thomas, Bargmann,
+# Michel and Telegdi. The rotation is that of `boris`, with the momentum in the middle of the
+# kick: for G = 0 in a magnetic field, spin and momentum turn alike. `G` is (g-2)/2.
+precess!(::Nothing, X, F, part, status, range, h, G) = nothing
+function precess!(spin, X, F, part, status, range, h, G)
+    first_ = first(range)
+    @inbounds for i in range
+        status[i] > 0 || continue
+        j = i - first_ + 1
+        ex, ey, ez, bx, by, bz = F[j, 1], F[j, 2], F[j, 3], F[j, 4], F[j, 5], F[j, 6]
+        k = h * part[i]
+        (ax, ay, az), (rx, ry, rz) = _boris_rotation(_short(X[i, 2]), _short(X[i, 4]), _short(X[i, 6]), ex, ey, ez, bx, by, bz, k)
+        gamma = sqrt(1.0 + ax * ax + ay * ay + az * az)
+        ux, uy, uz = ax + 0.5 * rx, ay + 0.5 * ry, az + 0.5 * rz
+        m = (k * C_LIGHT) * (G + 1.0 / gamma)
+        p = (k * C_LIGHT) * G * (ux * bx + uy * by + uz * bz) / (gamma * (gamma + 1.0))
+        e = k * (G + 1.0 / (gamma + 1.0)) / gamma
+        tx = m * bx - p * ux - e * (uy * ez - uz * ey)
+        ty = m * by - p * uy - e * (uz * ex - ux * ez)
+        tz = m * bz - p * uz - e * (ux * ey - uy * ex)
+        q = 2.0 / (1.0 + tx * tx + ty * ty + tz * tz)
+        sx, sy, sz = _short(spin[i, 1]), _short(spin[i, 2]), _short(spin[i, 3])
+        px = sx + (sy * tz - sz * ty)
+        py = sy + (sz * tx - sx * tz)
+        pz = sz + (sx * ty - sy * tx)
+        spin[i, 1] += q * (py * tz - pz * ty)
+        spin[i, 2] += q * (pz * tx - px * tz)
+        spin[i, 3] += q * (px * ty - py * tx)
+    end
+    return nothing
+end
+
 # ── one step ─────────────────────────────────────────────────────────────────
 
 # Everything about a step that is decided by branches, not by smooth functions.
@@ -231,6 +263,7 @@ struct StepInfo
     coulomb::Float64    # signed macroparticle charge / 4πε0 [V·m]
     h::Float64          # (q/mc)·dt/2
     beta::Float64       # emission velocity, 0 without a cathode
+    anomaly::Float64    # (g-2)/2
 end
 
 function begin_step!(w::Workspace, sim::Simulation, X, alive, charge, species::Species, t, dt)
@@ -247,10 +280,10 @@ function _step_info(sim::Simulation, n, flying, z, charge, species::Species, t, 
     image = selffield && cat !== nothing && cat.image && z < cat.zimage
     coulomb = sign(species.charge) * charge / n / (4pi * EPS0)
     return StepInfo(t, dt, selffield, image, coulomb, species.charge * C_LIGHT / species.mass * dt / 2,
-                    cat === nothing ? 0.0 : cat.beta)
+                    cat === nothing ? 0.0 : cat.beta, species.anomaly)
 end
 
-function step!(X, w::Workspace, sim::Simulation, s::StepInfo)
+function step!(X, spin, w::Workspace, sim::Simulation, s::StepInfo)
     n = size(X, 1)
     chunks = length(w.fields)
     half = C_LIGHT * s.dt / 2
@@ -260,17 +293,18 @@ function step!(X, w::Workspace, sim::Simulation, s::StepInfo)
     end
     eb, g, sc = s.selffield ? (w.sc.eb, w.sc.g, w.sc.sc) : (nothing, nothing, nothing)
     _pfor(chunks, sim.threaded) do c
-        finish_step!(X, w.part, w.fields[c], w.status, sim.line.groups, eb, g, sc, s.t + s.dt / 2, s.h, half, s.beta, _chunk(n, c))
+        finish_step!(X, spin, w.part, w.fields[c], w.status, sim.line.groups, eb, g, sc, s.t + s.dt / 2, s.h, half, s.beta, s.anomaly, _chunk(n, c))
     end
     return nothing
 end
 
 # Kick and second half drift for the particles in `range`. This is the part of a step that
 # treats particles independently; TimePadEnzymeExt differentiates it.
-function finish_step!(X, part, F, status, groups, eb, g, sc, t, h, half, beta, range)
+function finish_step!(X, spin, part, F, status, groups, eb, g, sc, t, h, half, beta, anomaly, range)
     fill!(F, 0.0)
     sc === nothing || gather!(F, X, status, eb, g, sc, range)
     external!(F, X, status, groups, t, range)
+    precess!(spin, X, F, part, status, range, h, anomaly)
     kick!(X, F, part, status, range, h)
     last_drift!(X, part, status, range, half, beta)
     return nothing
@@ -296,15 +330,23 @@ end
 
 Records every particle as it crosses the plane `z`: after tracking, `screen.data` is
 `N×6` with columns `(x, ux, y, uy, t, uz)` and `NaN` rows for particles that did not
-cross.
+cross. `screen.spin` is `N×3` with the spins, or `nothing` for a bunch without.
 """
 mutable struct Screen
     z::Float64
     data::Matrix{Float64}
+    spin::Union{Nothing,Matrix{Float64}}
 end
-Screen(z::Real) = Screen(z, zeros(0, 6))
+Screen(z::Real) = Screen(z, zeros(0, 6), nothing)
+function _clear!(screen::Screen, b::Bunch)
+    screen.data = fill(NaN, length(b), 6)
+    screen.spin = b.spin === nothing ? nothing : fill(NaN, length(b), 3)
+    return screen
+end
 
-function record!(screen::Screen, before, after, alive, t, dt)
+_record_spin!(screen, ::Nothing, after, i, f) = nothing
+_record_spin!(screen, before, after, i, f) = foreach(j -> screen.spin[i, j] = before[i, j] + f * (after[i, j] - before[i, j]), 1:3)
+function record!(screen::Screen, before, after, spin_before, spin_after, alive, t, dt)
     @inbounds for i in axes(after, 1)
         z0, z1 = before[i, 5], after[i, 5]
         (alive[i] && z0 < screen.z <= z1) || continue
@@ -312,6 +354,7 @@ function record!(screen::Screen, before, after, alive, t, dt)
         for j in 1:6
             screen.data[i, j] = j == 5 ? t + f * dt : before[i, j] + f * (after[i, j] - before[i, j])
         end
+        _record_spin!(screen, spin_before, spin_after, i, f)
     end
 end
 
@@ -332,16 +375,17 @@ _workspace(sim::Simulation{<:Beamline,Nothing}, n::Int) = Workspace(sim, n)
 function _propagate!(b::Bunch, sim::Simulation, workspace::Workspace, every, screens)
     stats = typeof(beam_stats(b))[]
     every > 0 && push!(stats, beam_stats(b))
-    for screen in screens
-        screen.data = fill(NaN, length(b), 6)
-    end
-    before = isempty(screens) ? b.X : similar(b.X)
+    foreach(screen -> _clear!(screen, b), screens)
+    before, spin_before = isempty(screens) ? (b.X, b.spin) : (similar(b.X), _copy(b.spin))
     for (n, dt) in enumerate(sim.plan.dts)
-        isempty(screens) || copyto!(before, b.X)
+        if !isempty(screens)
+            copyto!(before, b.X)
+            b.spin === nothing || copyto!(spin_before, b.spin)
+        end
         info = begin_step!(workspace, sim, b.X, b.alive, b.charge, b.species, b.t, dt)
-        step!(b.X, workspace, sim, info)
+        step!(b.X, b.spin, workspace, sim, info)
         find_losses!(b.alive, b.X, workspace.status, sim)
-        foreach(screen -> record!(screen, before, b.X, b.alive, b.t, dt), screens)
+        foreach(screen -> record!(screen, before, b.X, spin_before, b.spin, b.alive, b.t, dt), screens)
         b.t += dt
         any(b.alive) || error("all particles were lost by t = $(b.t) s")
         every > 0 && (n % every == 0 || n == length(sim.plan)) && push!(stats, beam_stats(b))
@@ -354,6 +398,8 @@ function propagate(b::Bunch, sim; kw...)
 end
 
 function _check_start(b::Bunch, sim::Simulation)
+    b.spin === nothing || isfinite(b.species.anomaly) || throw(ArgumentError(
+        "to track spins, give the species its anomaly (g - 2)/2: Species(mass, charge, anomaly)"))
     tol = 1e-6 * sim.plan.dts[1]
     abs(b.t - sim.plan.t0) <= tol + 8eps(abs(b.t)) || throw(ArgumentError(
         "the bunch is at t = $(b.t) s but the simulation starts at t = $(sim.plan.t0) s"))

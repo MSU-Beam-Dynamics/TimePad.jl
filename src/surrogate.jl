@@ -462,6 +462,8 @@ with_device(s::SurrogateSection, device; kw...) =
 
 # Whether the surrogate, and not the tracking code, handles this bunch.
 function uses_surrogate(s::SurrogateSection, b::Bunch)
+    b.spin === nothing || throw(ArgumentError(
+        "a surrogate does not know what happens to the spins: track the section, or drop them with polarize!(bunch, nothing)"))
     s.outside === :ignore && return true
     bad = outside_domain(s.surrogate, b, s.sim)
     isempty(bad) && return true
@@ -493,19 +495,18 @@ with_device(p::Pipeline, device; kw...) = Pipeline([with_device(s, device; kw...
 Base.show(io::IO, p::Pipeline) = print(io, "Pipeline(", join([s isa Simulation ? "tracked" : "surrogate" for s in p.sections], " → "), ")")
 function propagate!(b::Bunch, p::Pipeline; screens::AbstractVector{Screen}=Screen[], kw...)
     stats = typeof(beam_stats(b))[]
-    data = [fill(NaN, length(b), 6) for _ in screens]
+    total = [_clear!(Screen(screen.z), b) for screen in screens]
     for s in p.sections
-        for screen in screens
-            screen.data = fill(NaN, length(b), 6)
-        end
+        foreach(screen -> _clear!(screen, b), screens)
         append!(stats, s isa Simulation || !isempty(screens) ? propagate!(b, s; screens, kw...) : propagate!(b, s; kw...))
-        for (d, screen) in zip(data, screens)
-            crossed = .!isnan.(screen.data)
-            d[crossed] .= screen.data[crossed]
+        for (t, screen) in zip(total, screens), (to, from) in ((t.data, screen.data), (t.spin, screen.spin))
+            from === nothing && continue
+            crossed = .!isnan.(from)
+            to[crossed] .= from[crossed]
         end
     end
-    for (d, screen) in zip(data, screens)
-        screen.data = d
+    for (t, screen) in zip(total, screens)
+        screen.data, screen.spin = t.data, t.spin
     end
     return stats
 end

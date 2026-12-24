@@ -179,6 +179,35 @@ function orbit_tests()
     end
 end
 
+# The Wien filters are there to turn the spin from the direction of motion to the vertical.
+function spin_tests()
+    @testset "spin in the Wien filters" begin
+        line = gpt_line()
+        G, angle = ELECTRON.anomaly, deg2rad(16)
+        b = polarize!(Bunch(N_REF; charge=0.0), (0, 0, 1))
+        turns, spins = Float64[], SVector{3,Float64}[]
+        for s in (0.2, 1.3, 2.6)
+            b = propagate(b, Simulation(line, plan_steps(line, b; zstop=1.347 + s * cos(angle), dz=5e-4, du=0.01)))[1]
+            push!(spins, b.spin[1, :])
+            push!(turns, acos(clamp(dot(spins[end], normalize(b.X[1, [2, 4, 6]])), -1, 1)))
+        end
+        VERBOSE && println(rad2deg.(turns))
+        # Behind the bend: Gγ times its angle.
+        gamma = sqrt(1 + sum(abs2, b.X[1, [2, 4, 6]]))
+        @test turns[1] ≈ G * gamma * angle rtol = 0.02
+        # Per filter, from the fields on its axis: (q/m)·∫[(G + 1/γ)·B - (G + 1/(γ+1))·βE/c] dt.
+        integral(el) = (h = (TimePad.zrange(el)[2] - TimePad.zrange(el)[1]) / 5000;
+                        h * sum(k -> field_at(Beamline(:a => el), 0.0, 0.0, TimePad.zrange(el)[1] + (k - 0.5) * h, 0.0), 1:5000))
+        e, m = integral(line[:e1].element)[2], integral(line[:b1].element)[4]
+        beta = sqrt(1 - 1 / gamma^2)
+        filter = ((G + 1 / gamma) * C_LIGHT * abs(m) / beta - (G + 1 / (gamma + 1)) * abs(e)) / ELECTRON.mass
+        @test rad2deg(filter) ≈ 45 atol = 0.5
+        @test turns[2] ≈ filter atol = deg2rad(0.3)
+        @test turns[3] ≈ 2filter atol = deg2rad(0.5)
+        @test abs(spins[3][2]) > 0.9999
+    end
+end
+
 const VERBOSE = haskey(ENV, "TIMEPAD_VERBOSE")
 @testset "preinjector" begin
     if isempty(DIR)
@@ -189,5 +218,6 @@ const VERBOSE = haskey(ENV, "TIMEPAD_VERBOSE")
         gun_tests()
         solenoid_tests()
         orbit_tests()
+        spin_tests()
     end
 end

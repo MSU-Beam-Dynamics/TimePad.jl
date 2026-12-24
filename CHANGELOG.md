@@ -22,6 +22,8 @@ uses [semantic versioning](https://semver.org/).
 - `SectorField`, a sector magnet with pole-face angles.
 - Tracking on Apple and NVIDIA GPUs: `with_device`, and `device` and `precision` of `Simulation`
   (with Metal or CUDA). CUDA has not been run on a GPU yet.
+- Spin tracking: `polarize!`, `polarization`, `Bunch.spin`, `Screen.spin`, and `Species` with the
+  anomaly of the magnetic moment. A loss in `value_and_gradient` may take the spins.
 
 ### Changed
 

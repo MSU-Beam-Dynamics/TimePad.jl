@@ -11,7 +11,7 @@ using TimePad
 using TimePad: Workspace, SpaceChargeWork, StepInfo, NGEOM, DEPOSIT_BLOCKS, AxisMap, FieldTable,
                begin_step!, step!, find_losses!, finish_step!, first_drift!, geometry!, deposit!, charge!, selffield!,
                green_corners!, image_corners!, fill_green!, fill_green_image!, fill_charge!, convolve!, add_field!,
-               _pfor, _block, _chunk, _check_start, C_LIGHT, CHUNK,
+               _pfor, _block, _copy, _chunk, _check_start, C_LIGHT, CHUNK,
                apply_shears!, condition!, prepare!, Prepared, shears, uses_surrogate, _ncoef,
                SVector, SMatrix, StaticArray, Random
 using Enzyme
@@ -49,14 +49,16 @@ end
 struct AdjointWork{G,S}
     mid::Matrix{Float64}            # coordinates at the middle of the step
     scratch::Matrix{Float64}
+    spin::Union{Nothing,Matrix{Float64}}
     dpart::Vector{Float64}
     fields::Vector{Matrix{Float64}}
     dfields::Vector{Matrix{Float64}}
     dgroups::Vector{G}              # one shadow of the beamline per task
     sc::S
 end
-function AdjointWork(sim::Simulation, w::Workspace, n::Int)
-    return AdjointWork(zeros(n, 6), zeros(n, 6), zeros(n), [zeros(CHUNK, 6) for _ in 1:DEPOSIT_BLOCKS], [zeros(CHUNK, 6) for _ in 1:DEPOSIT_BLOCKS],
+function AdjointWork(sim::Simulation, w::Workspace, b::Bunch)
+    n = length(b)
+    return AdjointWork(zeros(n, 6), zeros(n, 6), _copy(b.spin), zeros(n), [zeros(CHUNK, 6) for _ in 1:DEPOSIT_BLOCKS], [zeros(CHUNK, 6) for _ in 1:DEPOSIT_BLOCKS],
         [Enzyme.make_zero(sim.line.groups) for _ in 1:DEPOSIT_BLOCKS], w.sc === nothing ? nothing : SelfFieldShadow(w.sc))
 end
 
@@ -127,9 +129,9 @@ function selffield_adjoint!(dX, dpart, d::SelfFieldShadow, w::SpaceChargeWork, X
     return dcoulomb
 end
 
-# Turn dX from the derivative at the end of a step into that at its start `X`.
-# Returns the derivative with respect to the charge factor.
-function step_adjoint!(dX, a::AdjointWork, X, w::Workspace, sim::Simulation, s::StepInfo)
+# Turn dX and dspin from the derivatives at the end of a step into those at its start, `X` and
+# `spin`. Returns the derivative with respect to the charge factor.
+function step_adjoint!(dX, dspin, a::AdjointWork, X, spin, w::Workspace, sim::Simulation, s::StepInfo)
     n = size(X, 1)
     chunks = length(w.fields)
     half = C_LIGHT * s.dt / 2
@@ -143,15 +145,16 @@ function step_adjoint!(dX, a::AdjointWork, X, w::Workspace, sim::Simulation, s::
         eb, g, sc = w.sc.eb, w.sc.g, w.sc.sc
     end
     copyto!(a.scratch, a.mid)
+    spin === nothing || copyto!(a.spin, spin)
     groups = sim.line.groups
     _pfor(DEPOSIT_BLOCKS, threaded) do k
         deb, dg = s.selffield ? (a.sc.eb_task[k], a.sc.g_task[k]) : (nothing, nothing)
         s.selffield && (fill!(deb, 0.0); fill!(dg, 0.0))
         for c in _block(chunks, DEPOSIT_BLOCKS, k)
             fill!(a.dfields[k], 0.0)
-            Enzyme.autodiff(REVERSE, Const(finish_step!), Const, Duplicated(a.scratch, dX), Duplicated(w.part, a.dpart),
+            Enzyme.autodiff(REVERSE, Const(finish_step!), Const, Duplicated(a.scratch, dX), _dup(a.spin, dspin), Duplicated(w.part, a.dpart),
                             Duplicated(a.fields[k], a.dfields[k]), Const(w.status), _dup(groups, a.dgroups[k]), _dup(eb, deb), _dup(g, dg), Const(sc),
-                            Const(s.t + s.dt / 2), Const(s.h), Const(half), Const(s.beta), Const(_chunk(n, c)))
+                            Const(s.t + s.dt / 2), Const(s.h), Const(half), Const(s.beta), Const(s.anomaly), Const(_chunk(n, c)))
         end
     end
     dcoulomb = 0.0
@@ -181,6 +184,7 @@ end
 struct Tape
     bunch::Bunch                    # initial bunch
     states::Vector{Matrix{Float64}} # X before steps 1, 1 + stride, 1 + 2stride, …
+    spins::Vector{Union{Nothing,Matrix{Float64}}}   # and the spins
     stride::Int
     lost::Vector{Int}               # step in which a particle was lost
     times::Vector{Float64}          # t before every step
@@ -189,16 +193,16 @@ end
 function record(sim::Simulation, bunch::Bunch, w::Workspace, memory)
     _check_start(bunch, sim)
     n = length(sim.plan)
-    stride = n * sizeof(bunch.X) <= memory ? 1 : ceil(Int, sqrt(n))
+    stride = n * (sizeof(bunch.X) + (bunch.spin === nothing ? 0 : sizeof(bunch.spin))) <= memory ? 1 : ceil(Int, sqrt(n))
     b = copy(bunch)
     lost = [a ? typemax(Int) : 0 for a in b.alive]
-    states = Matrix{Float64}[]
+    states, spins = Matrix{Float64}[], Union{Nothing,Matrix{Float64}}[]
     times = Float64[]
     for (i, dt) in enumerate(sim.plan.dts)
-        (i - 1) % stride == 0 && push!(states, copy(b.X))
+        (i - 1) % stride == 0 && (push!(states, copy(b.X)); push!(spins, _copy(b.spin)))
         push!(times, b.t)
         info = begin_step!(w, sim, b.X, b.alive, b.charge, b.species, b.t, dt)
-        step!(b.X, w, sim, info)
+        step!(b.X, b.spin, w, sim, info)
         find_losses!(b.alive, b.X, w.status, sim)
         for p in eachindex(lost)
             b.alive[p] || lost[p] != typemax(Int) || (lost[p] = i)
@@ -206,31 +210,34 @@ function record(sim::Simulation, bunch::Bunch, w::Workspace, memory)
         b.t += dt
         any(b.alive) || error("all particles were lost by t = $(b.t) s")
     end
-    return b, Tape(copy(bunch), states, stride, lost, times)
+    return b, Tape(copy(bunch), states, spins, stride, lost, times)
 end
 
-# Pull dX back through `sim`. Returns the derivative with respect to the charge and the
+# Pull dX and dspin back through `sim`. Returns the derivative with respect to the charge and the
 # shadow of the beamline.
-function pull_back!(dX, tape::Tape, sim::Simulation, w::Workspace)
+function pull_back!(dX, dspin, tape::Tape, sim::Simulation, w::Workspace)
     bunch = tape.bunch
     npart = length(bunch)
-    a = AdjointWork(sim, w, npart)
+    a = AdjointWork(sim, w, bunch)
     alive = similar(bunch.alive)
     info(X, i) = begin_step!(w, sim, X, alive .= tape.lost .>= i, bunch.charge, bunch.species, tape.times[i], sim.plan.dts[i])
     dcoulomb = 0.0
     segment = [zeros(npart, 6) for _ in 2:tape.stride]
+    spin_segment = [_copy(bunch.spin) for _ in 2:tape.stride]
     n = length(sim.plan)
     for s in length(tape.states):-1:1
         first_ = (s - 1) * tape.stride + 1
         last_ = min(n, s * tape.stride)
-        states = [[tape.states[s]]; segment]
+        states, spins = [[tape.states[s]]; segment], [[tape.spins[s]]; spin_segment]
         for i in first_:last_-1
             X = copyto!(states[i-first_+2], states[i-first_+1])
-            step!(X, w, sim, info(X, i))
+            spin = spins[i-first_+2]
+            spin === nothing || copyto!(spin, spins[i-first_+1])
+            step!(X, spin, w, sim, info(X, i))
         end
         for i in last_:-1:first_
             X = states[i-first_+1]
-            dcoulomb += step_adjoint!(dX, a, X, w, sim, info(X, i))
+            dcoulomb += step_adjoint!(dX, dspin, a, X, spins[i-first_+1], w, sim, info(X, i))
         end
     end
     groups = a.dgroups[1]
@@ -246,10 +253,11 @@ _sum(a::Union{AxisMap,FieldTable}, b) = a
 _sum(a::E, b::E) where {E<:FieldElement} = E((_sum(getfield(a, i), getfield(b, i)) for i in 1:fieldcount(E))...)
 
 function loss_and_seed(loss, b::Bunch)
-    dX = zero(b.X)
+    dX, dspin = zero(b.X), b.spin === nothing ? nothing : zero(b.spin)
+    spins = dspin !== nothing && applicable(loss, b.X, b.alive, b.spin) ? (Duplicated(copy(b.spin), dspin),) : ()
     value = Enzyme.autodiff(Enzyme.set_runtime_activity(Enzyme.ReverseWithPrimal), Const(loss), Active,
-                            Duplicated(copy(b.X), dX), Const(b.alive))[2]
-    return value, dX
+                            Duplicated(copy(b.X), dX), Const(b.alive), spins...)[2]
+    return value, dX, dspin
 end
 
 function TimePad.value_and_gradient(loss, sim::Simulation, bunch::Bunch; kw...)
@@ -272,14 +280,14 @@ function TimePad.value_and_gradient(loss, p::Pipeline, bunch::Bunch; knobs=Knob[
             return (; section, tape=before, w=nothing)
         end
     end
-    value, dX = loss_and_seed(loss, b)
+    value, dX, dspin = loss_and_seed(loss, b)
     dcharge = 0.0
     line = first(p.sections) isa Simulation ? first(p.sections).line : first(p.sections).sim.line
     groups = Enzyme.make_zero(line.groups)
     total = Beamline(groups, line.names, line.where_, 0.0)
     for r in reverse(records)
         if r.section isa Simulation
-            dq, dgroups = pull_back!(dX, r.tape, r.section, r.w)
+            dq, dgroups = pull_back!(dX, dspin, r.tape, r.section, r.w)
             foreach(_accumulate!, groups, dgroups)
         else
             dq, dsettings, dgroups = surrogate_adjoint!(dX, r.section, r.tape)
@@ -291,7 +299,7 @@ function TimePad.value_and_gradient(loss, p::Pipeline, bunch::Bunch; knobs=Knob[
         end
         dcharge += dq
     end
-    return (; value, knobs=knob_values(total, knobs), line=total, charge=dcharge, X=dX, bunch=b)
+    return (; value, knobs=knob_values(total, knobs), line=total, charge=dcharge, X=dX, spin=dspin, bunch=b)
 end
 
 # ── surrogates ───────────────────────────────────────────────────────────────

@@ -158,6 +158,29 @@ end
     end
 end
 
+@testset "spin" begin
+    b = gaussian_bunch(Xoshiro(11), 2000; charge=20e-12, ek=2e6, sigma_x=5e-4, sigma_z=8e-4, emit_x=1e-6)
+    b.alive[5] = false
+    polarize!(b, (0.6, 0.0, 0.8))
+    line = every_element()
+    sim = Simulation(line, plan_steps(line, b; zstop=0.75, dz=4e-3); spacecharge=SpaceCharge(; grid=(16, 16, 16), align=true))
+    screen = Screen(0.33)
+    ref, stats = propagate(b, sim; every=70, screens=[screen])
+    @test norm(polarization(ref) - polarization(b)) > 0.1
+    for T in PRECISIONS
+        dscreen = Screen(0.33)
+        o, dstats = propagate(b, on(sim, T); every=70, screens=[dscreen])
+        tol = T === Float64 ? 1e-8 : 2e-5
+        @test deviation(ref, o) < tolerance(T)
+        @test maximum(abs, o.spin .- ref.spin) < tol
+        @test all(i -> abs(norm(o.spin[i, :]) - 1) < (T === Float64 ? 1e-12 : 1e-5), 1:length(b))
+        @test isnan.(dscreen.spin) == isnan.(screen.spin)
+        @test maximum(abs, filter(!isnan, dscreen.spin .- screen.spin)) < tol
+        @test all(abs(s.spin_z - d.spin_z) < tol for (s, d) in zip(stats, dstats))
+        @test propagate(b, on(sim, T))[1].spin == o.spin
+    end
+end
+
 @testset "same bits in every run" begin
     b = gaussian_bunch(Xoshiro(6), 20_000; charge=100e-12, ek=1e6, sigma_x=5e-4, sigma_z=5e-4, emit_x=1e-6)
     line = every_element()
